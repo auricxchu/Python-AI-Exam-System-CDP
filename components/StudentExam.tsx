@@ -55,6 +55,29 @@ const StudentExam: React.FC<StudentExamProps> = ({ user, config, questions, onEx
   const [reportExportMeta, setReportExportMeta] = useState<{ filename: string; content: string } | null>(null);
   const [desktopExportStatus, setDesktopExportStatus] = useState<{ success: boolean; path?: string; error?: string; auto?: boolean } | null>(null);
   const [isExportingReport, setIsExportingReport] = useState(false);
+  const [satisfaction, setSatisfaction] = useState<number | null>(null);
+
+  const handleSatisfaction = (level: number) => {
+    setSatisfaction(level);
+    try {
+      localStorage.setItem(`exam_satisfaction_${user.studentId}_${Date.now()}`, String(level));
+    } catch { /* ignore */ }
+    // Fire-and-forget: upload to cloud, ignore failures silently
+    cloudService.submitSatisfactionRating({
+      studentId: user.studentId,
+      studentName: user.name,
+      examTitle: config.examTitle,
+      score: finalScore,
+      rating: level,
+      aiProvider: usedProvider,
+    }).catch(() => { /* ignore */ });
+  };
+
+  const getThankYouText = (level: number) => {
+    if (level <= 2) return '感谢反馈，我们会持续改进评卷质量。';
+    if (level === 3) return '感谢反馈，我们会努力做得更好。';
+    return '感谢您的肯定，很高兴能帮到你！';
+  };
 
   const providerLabel = (value: AiProvider) => {
     switch (value) {
@@ -619,7 +642,7 @@ const StudentExam: React.FC<StudentExamProps> = ({ user, config, questions, onEx
           result: createBlankGradingResult()
         };
       }
-      const result = await gradeQuestion(q.title, q.description, code, resolvedProvider);
+      const result = await gradeQuestion(q.title, q.description, code, resolvedProvider, q.rubric);
       return { id: q.id, result };
     });
 
@@ -1222,6 +1245,36 @@ const StudentExam: React.FC<StudentExamProps> = ({ user, config, questions, onEx
                   </Button>
                 </div>
               </div>
+
+              {/* Satisfaction survey */}
+              {satisfaction === null ? (
+                <div className={`pt-5 mt-5 border-t ${asideDividerClass}`}>
+                  <p className={`text-xs font-medium mb-3 text-center ${textMutedClass}`}>此次考试与评分体验如何？请帮助我们做的更好！</p>
+                  <div className="flex justify-center gap-1">
+                    {[
+                      { level: 1, emoji: '😡', label: '很不满意' },
+                      { level: 2, emoji: '😟', label: '不满意' },
+                      { level: 3, emoji: '😐', label: '一般' },
+                      { level: 4, emoji: '😊', label: '满意' },
+                      { level: 5, emoji: '🤩', label: '非常满意' },
+                    ].map(({ level, emoji, label }) => (
+                      <button
+                        key={level}
+                        onClick={() => handleSatisfaction(level)}
+                        className="flex flex-col items-center gap-0.5 px-2 py-1 rounded-xl transition-all hover:scale-110 hover:bg-white/10"
+                        title={label}
+                      >
+                        <span className="text-2xl select-none">{emoji}</span>
+                        <span className={`text-[10px] leading-tight select-none ${textMutedClass}`}>{label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div className={`pt-5 mt-5 border-t ${asideDividerClass}`}>
+                  <p className={`text-xs text-center leading-relaxed ${textMutedClass}`}>{getThankYouText(satisfaction)}</p>
+                </div>
+              )}
             </div>
 
             {/* Right column — review summary + per-question results */}
@@ -1318,84 +1371,85 @@ const StudentExam: React.FC<StudentExamProps> = ({ user, config, questions, onEx
                           <div className={`text-xs mt-2 ${textMutedClass}`}>标准评分: {res.score}%</div>
                         </div>
                       </div>
-
-                      {/* Skill completion bars (new format) */}
-                      {res.skillCompletions && res.skillCompletions.length > 0 ? (
-                        <div className="space-y-1.5 mt-4">
-                          <span className={`text-xs font-bold ${textMutedClass}`}>能力完成度</span>
-                          {res.skillCompletions.map((skill) => {
-                            const rubricDef = res.rubricUsed?.find(r => r.skillId === skill.skillId);
-                            const earnedPct = Math.round(skill.completion * 100);
-                            const barColor = earnedPct >= 80 ? 'bg-emerald-500' : earnedPct >= 50 ? 'bg-yellow-500' : 'bg-red-500';
-                            return (
-                              <div key={skill.skillId} className="flex items-center gap-2">
-                                <span className={`text-xs truncate w-28 ${textMutedClass}`} title={rubricDef?.description}>{rubricDef?.description || skill.skillId}</span>
-                                <div className={`flex-1 h-1.5 rounded-full overflow-hidden ${isLightTheme ? 'bg-slate-200' : 'bg-slate-700'}`}>
-                                  <div className={`h-full ${barColor} rounded-full transition-all duration-500`} style={{ width: `${earnedPct}%` }} />
-                                </div>
-                                <span className={`text-xs w-8 text-right ${textMutedClass}`}>{earnedPct}%</span>
-                                {rubricDef && (
-                                  <span className={`text-xs w-14 text-right ${textMutedClass}`}>
-                                    {Math.round(rubricDef.score * skill.completion)}/{rubricDef.score}
-                                  </span>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      ) : res.blank ? (
-                        <div className={`text-xs px-2.5 py-1 rounded-full border inline-block mt-4 ${
-                          isLightTheme
-                            ? 'border-slate-200 bg-slate-100 text-slate-500'
-                            : 'border-slate-700 bg-slate-800/50 text-slate-500'
-                        }`}>
-                          本题暂未作答
-                        </div>
-                      ) : (
-                        /* Fallback: old deduction tag display for old reports */
-                        <div className="flex flex-wrap gap-2 mt-4">
-                          {res.detectedTags && res.detectedTags.length > 0 ? (
-                            res.detectedTags.map((tag) => (
-                              <div
-                                key={`${q.id}-${tag.code}`}
-                                className={`text-xs px-2.5 py-1 rounded-full border ${getDeductionToneClass(tag.category, isLightTheme)}`}
-                                title={tag.evidence}
-                              >
-                                {tag.label} (-{tag.weight}%)
-                              </div>
-                            ))
-                          ) : (
-                            <div className={noDeductionChipClass}>
-                              未命中固定扣分标签
-                            </div>
-                          )}
-                          {res.scoreBreakdown?.floorApplied && (
-                            <div className={floorChipClass}>
-                              已触发关键路径保底
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      {/* Light deductions (if any) */}
-                      {res.lightDeductions && res.lightDeductions.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5 mt-2">
-                          {res.lightDeductions.map((ded) => (
-                            <div
-                              key={`${q.id}-${ded.code}`}
-                              className={`text-xs px-2 py-0.5 rounded-full border ${getDeductionToneClass(ded.category, isLightTheme)}`}
-                              title={ded.evidence}
-                            >
-                              {ded.label} (-{ded.weight})
-                            </div>
-                          ))}
-                        </div>
-                      )}
                     </div>
                     </div>
 
                       {isExpanded && (
-                        <div className={`ml-[52px] mr-5 pb-5 space-y-4 ${resultDividerClass}`}>
+                        <>
+                        {/* Skill completion bars (new format) */}
+                        {res.skillCompletions && res.skillCompletions.length > 0 ? (
+                          <div className="space-y-1.5 mt-2 mb-4 ml-[52px] mr-5">
+                            <span className={`text-xs font-bold ${textMutedClass}`}>能力完成度</span>
+                            {res.skillCompletions.map((skill) => {
+                              const rubricDef = res.rubricUsed?.find(r => r.skillId === skill.skillId);
+                              const earnedPct = Math.round(skill.completion * 100);
+                              const barColor = earnedPct >= 80 ? 'bg-emerald-500' : earnedPct >= 50 ? 'bg-yellow-500' : 'bg-red-500';
+                              return (
+                                <div key={skill.skillId} className="flex items-center gap-2">
+                                  <span className={`text-xs truncate w-28 ${textMutedClass}`} title={rubricDef?.description}>{rubricDef?.description || skill.skillId}</span>
+                                  <div className={`flex-1 h-1.5 rounded-full overflow-hidden ${isLightTheme ? 'bg-slate-200' : 'bg-slate-700'}`}>
+                                    <div className={`h-full ${barColor} rounded-full transition-all duration-500`} style={{ width: `${earnedPct}%` }} />
+                                  </div>
+                                  <span className={`text-xs w-8 text-right ${textMutedClass}`}>{earnedPct}%</span>
+                                  {rubricDef && (
+                                    <span className={`text-xs w-14 text-right ${textMutedClass}`}>
+                                      {Math.round(rubricDef.score * skill.completion)}/{rubricDef.score}
+                                    </span>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ) : res.blank ? (
+                          <div className={`text-xs px-2.5 py-1 rounded-full border inline-block mt-4 ml-[52px] ${
+                            isLightTheme
+                              ? 'border-slate-200 bg-slate-100 text-slate-500'
+                              : 'border-slate-700 bg-slate-800/50 text-slate-500'
+                          }`}>
+                            本题暂未作答
+                          </div>
+                        ) : (
+                          /* Fallback: old deduction tag display for old reports */
+                          <div className="flex flex-wrap gap-2 mt-4 ml-[52px] mr-5">
+                            {res.detectedTags && res.detectedTags.length > 0 ? (
+                              res.detectedTags.map((tag) => (
+                                <div
+                                  key={`${q.id}-${tag.code}`}
+                                  className={`text-xs px-2.5 py-1 rounded-full border ${getDeductionToneClass(tag.category, isLightTheme)}`}
+                                  title={tag.evidence}
+                                >
+                                  {tag.label} (-{tag.weight}%)
+                                </div>
+                              ))
+                            ) : (
+                              <div className={noDeductionChipClass}>
+                                未命中固定扣分标签
+                              </div>
+                            )}
+                            {res.scoreBreakdown?.floorApplied && (
+                              <div className={floorChipClass}>
+                                已触发关键路径保底
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Light deductions (if any) */}
+                        {res.lightDeductions && res.lightDeductions.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 mt-2 ml-[52px] mr-5">
+                            {res.lightDeductions.map((ded) => (
+                              <div
+                                key={`${q.id}-${ded.code}`}
+                                className={`text-xs px-2 py-0.5 rounded-full border ${getDeductionToneClass(ded.category, isLightTheme)}`}
+                                title={ded.evidence}
+                              >
+                                {ded.label} (-{ded.weight})
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        <div className={`ml-[52px] mr-5 pb-5 space-y-4 mt-4 ${resultDividerClass}`}>
                           <div className={`${isLightTheme ? 'bg-slate-50 border-slate-200' : 'bg-slate-950/60 border-slate-800/80'} p-4 rounded-xl border`}>
                             <span className={`font-bold block mb-2 ${textPrimaryClass}`}>题目内容</span>
                             <p className={`text-sm whitespace-pre-wrap leading-7 ${summaryListClass}`}>{q.description}</p>
@@ -1532,6 +1586,7 @@ const StudentExam: React.FC<StudentExamProps> = ({ user, config, questions, onEx
                             )}
                           </div>
                         </div>
+                        </>
                       )}
                     </div>
                   );

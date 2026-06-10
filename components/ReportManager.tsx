@@ -111,17 +111,8 @@ const ReportManager: React.FC<ReportManagerProps> = ({ theme }) => {
     setSelectedIds(newSelected);
   };
 
-  const getReportFilename = (report: ExamReportRow) => {
-    if (report.report_url) {
-      const parts = report.report_url.split('/');
-      const leaf = parts[parts.length - 1];
-      if (leaf) return decodeURIComponent(leaf);
-    }
-    return `${report.student_id}_${report.student_name}_ExamReport.txt`;
-  };
-
   const downloadSingle = async (report: ExamReportRow) => {
-    const filename = getReportFilename(report);
+    const filename = `${report.student_id}_${report.student_name}_成绩单.txt`;
     if (report.report_url) {
       const text = await cloudService.fetchReportBlob(report.report_url);
       if (text) {
@@ -145,7 +136,7 @@ const ReportManager: React.FC<ReportManagerProps> = ({ theme }) => {
       } else {
         const zip = new JSZip();
         for (const report of selected) {
-          const filename = getReportFilename(report);
+          const filename = `${report.student_id}_${report.student_name}_成绩单.txt`;
           let text: string | null = null;
           if (report.report_url) {
             text = await cloudService.fetchReportBlob(report.report_url);
@@ -503,6 +494,20 @@ const ReportManager: React.FC<ReportManagerProps> = ({ theme }) => {
 
 const ReportPreview: React.FC<{ report: ExamReportRow; theme: 'light' | 'dark' }> = ({ report, theme }) => {
   const isLight = theme === 'light';
+  const [collapsedQuestions, setCollapsedQuestions] = useState<Set<string>>(new Set());
+
+  const toggleQuestionCollapse = (questionId: string) => {
+    setCollapsedQuestions(prev => {
+      const next = new Set(prev);
+      if (next.has(questionId)) {
+        next.delete(questionId);
+      } else {
+        next.add(questionId);
+      }
+      return next;
+    });
+  };
+
   const json = report.report_json;
   const questions = json?.questions || [];
   const results = json?.results || {};
@@ -609,18 +614,33 @@ const ReportPreview: React.FC<{ report: ExamReportRow; theme: 'light' | 'dark' }
         return (
           <div key={q.id} className={panelClass}>
             {/* Question header */}
-            <div className="flex items-start justify-between mb-2">
-              <div>
-                <span className={`font-bold ${textPrimary}`}>第{idx + 1}题：{q.title}</span>
-                <div className={`flex flex-wrap gap-2 mt-1 text-xs ${textMuted}`}>
-                  <span>{q.difficulty}</span>
-                  <span>满分 {q.points} 分</span>
-                  <span>得分 <span className="font-bold">{pts}</span> 分</span>
-                  <span>评分 {res.score}%</span>
+            <div
+              className="flex items-start justify-between mb-2 cursor-pointer select-none"
+              onClick={() => toggleQuestionCollapse(q.id)}
+            >
+              <div className="flex items-start gap-2">
+                <span className="mt-0.5">
+                  {collapsedQuestions.has(q.id) ? (
+                    <ChevronRight className="w-4 h-4" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4" />
+                  )}
+                </span>
+                <div>
+                  <span className={`font-bold ${textPrimary}`}>第{idx + 1}题：{q.title}</span>
+                  <div className={`flex flex-wrap gap-2 mt-1 text-xs ${textMuted}`}>
+                    <span>{q.difficulty}</span>
+                    <span>满分 {q.points} 分</span>
+                    <span>得分 <span className="font-bold">{pts}</span> 分</span>
+                    <span>评分 {res.score}%</span>
+                  </div>
                 </div>
               </div>
             </div>
 
+            {/* Collapsible detail content */}
+            {!collapsedQuestions.has(q.id) && (
+              <>
             {/* Question description */}
             <p className={`text-xs whitespace-pre-wrap leading-relaxed mb-3 ${textMuted}`}>{q.description}</p>
 
@@ -791,6 +811,8 @@ const ReportPreview: React.FC<{ report: ExamReportRow; theme: 'light' | 'dark' }
                   <pre className={codeBlockClass}>{answers[q.id]}</pre>
                 </div>
               ) : null
+            )}
+              </>
             )}
           </div>
         );

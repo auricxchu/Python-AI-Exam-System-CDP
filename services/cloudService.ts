@@ -334,6 +334,42 @@ export const cloudService = {
   },
 
   /**
+   * Submit satisfaction rating for exam grading
+   */
+  submitSatisfactionRating: async (params: {
+    studentId: string;
+    studentName: string;
+    examTitle: string;
+    score: number;
+    rating: number;
+    aiProvider?: string;
+  }): Promise<CloudResult> => {
+    if (!supabase) {
+      return { success: false, error: "Supabase not configured" };
+    }
+    try {
+      const { error } = await supabase
+        .from("satisfaction_ratings")
+        .insert([{
+          student_id: params.studentId,
+          student_name: params.studentName,
+          exam_title: params.examTitle,
+          score: Math.round(params.score),
+          rating: params.rating,
+          ai_provider: params.aiProvider || null,
+        }]);
+      if (error) throw error;
+      return { success: true };
+    } catch (error: any) {
+      if (isNetworkError(error)) {
+        return { success: false, error: "网络不可用，评价已保存到本地" };
+      }
+      console.warn("Satisfaction rating submit error:", error);
+      return { success: false, error: error?.message || "Unknown error" };
+    }
+  },
+
+  /**
    * Fetch all exam reports from Supabase
    */
   fetchExamReports: async (): Promise<ExamReportRow[]> => {

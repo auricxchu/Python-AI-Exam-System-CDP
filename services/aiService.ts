@@ -1464,34 +1464,40 @@ export const gradeQuestion = async (
   title: string,
   description: string,
   code: string,
-  provider: AiProvider = "deepseek"
+  provider: AiProvider = "deepseek",
+  rubric?: SkillRubric[]
 ): Promise<GradingResult> => {
   if (!isMeaningfulCode(code)) {
     return createBlankGradingResult();
   }
 
+  // Use teacher-defined rubric directly when available
+  if (rubric && rubric.length > 0) {
+    return gradeQuestionWithRubric(title, description, code, rubric, provider);
+  }
+
   // Try to get rubric: first from cache, then infer if needed
   const cacheKey = rubricCacheKey(title, description);
-  let rubric = rubricCache.get(cacheKey);
+  let inferredRubric = rubricCache.get(cacheKey);
 
-  if (!rubric) {
+  if (!inferredRubric) {
     const inferred = await callRubricInference(provider, title, description);
     if (inferred && inferred.length > 0) {
       rubricCache.set(cacheKey, inferred);
-      rubric = inferred as SkillRubric[] | undefined;
+      inferredRubric = inferred as SkillRubric[] | undefined;
     }
   }
 
   // If still no rubric (AI inference failed), use a minimal fallback rubric
-  if (!rubric || rubric.length === 0) {
-    rubric = [
+  if (!inferredRubric || inferredRubric.length === 0) {
+    inferredRubric = [
       { skillId: "input_processing", description: "输入处理", score: 20 },
       { skillId: "core_logic", description: "核心逻辑实现", score: 50 },
       { skillId: "output_result", description: "输出结果", score: 30 }
     ]; // scores sum to 100%
   }
 
-  return gradeQuestionWithRubric(title, description, code, rubric, provider);
+  return gradeQuestionWithRubric(title, description, code, inferredRubric, provider);
 };
 
 // ═══════════════════════════════════════════════════════════════
