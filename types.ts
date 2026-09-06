@@ -125,12 +125,13 @@ export interface GradingResult {
   blank: boolean;
   correctedAnswer?: string;
 
-  // New: skill-based scoring
+  // Skill-based scoring. The deduction fields are retained as optional data so
+  // reports created by earlier versions can still be displayed.
   skillCompletions: SkillCompletion[];
   rubricUsed: SkillRubric[];
   skillScore: number;
-  lightDeductions: LightDeductionHit[];
-  deductionTotal: number;
+  lightDeductions?: LightDeductionHit[];
+  deductionTotal?: number;
 
   // Legacy fields (derived from new fields for backward compat)
   pathHit: boolean;

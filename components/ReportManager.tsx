@@ -865,7 +865,6 @@ function generateTxtFromJson(report: ExamReportRow): string {
     lines.push(answers[q.id] || "(未作答)");
     lines.push("");
     lines.push(`[能力得分]: ${res.skillScore} / 100`);
-    lines.push(`[轻量扣分]: -${res.deductionTotal}`);
     lines.push(`[最终得分]: ${res.score} / 100`);
 
     if (res.skillCompletions && res.skillCompletions.length > 0) {
@@ -873,12 +872,6 @@ function generateTxtFromJson(report: ExamReportRow): string {
       res.skillCompletions.forEach((skill) => {
         const def = res.rubricUsed.find(r => r.skillId === skill.skillId);
         lines.push(`- ${def?.description || skill.skillId}: ${Math.round(skill.completion * 100)}% (${def ? Math.round(def.score * skill.completion) : '?'}/${def?.score || '?'}分)`);
-      });
-    }
-    if (res.lightDeductions && res.lightDeductions.length > 0) {
-      lines.push("[轻量扣分明细]");
-      res.lightDeductions.forEach((ded) => {
-        lines.push(`- ${ded.label} (-${ded.weight}%): ${ded.evidence}`);
       });
     }
     lines.push(`[做得好的点]: ${res.summary.highlights}`);

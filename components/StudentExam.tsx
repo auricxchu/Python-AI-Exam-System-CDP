@@ -591,7 +591,6 @@ const StudentExam: React.FC<StudentExamProps> = ({ user, config, questions, onEx
       lines.push(answers[q.id] || "(未作答)");
       lines.push("");
       lines.push(`[能力得分]: ${res.skillScore} / 100`);
-      lines.push(`[轻量扣分]: -${res.deductionTotal}`);
       lines.push(`[最终得分]: ${res.score} / 100`);
       if (res.skillCompletions && res.skillCompletions.length > 0) {
         lines.push("[能力完成度]");
@@ -603,12 +602,6 @@ const StudentExam: React.FC<StudentExamProps> = ({ user, config, questions, onEx
         lines.push("[扣分明细]");
         res.detectedTags.forEach((tag) => {
           lines.push(`- ${tag.label} (-${tag.weight}%): ${tag.evidence}`);
-        });
-      }
-      if (res.lightDeductions && res.lightDeductions.length > 0) {
-        lines.push("[轻量扣分明细]");
-        res.lightDeductions.forEach((ded) => {
-          lines.push(`- ${ded.label} (-${ded.weight}%): ${ded.evidence}`);
         });
       }
       lines.push(`[做得好的点]: ${res.summary.highlights}`);
@@ -975,7 +968,7 @@ const StudentExam: React.FC<StudentExamProps> = ({ user, config, questions, onEx
           panelClassName="max-w-[60vw]"
           footer={<Button onClick={() => setScoringInfoOpen(false)}>我知道了</Button>}
         >
-          <div className={`grid grid-cols-3 gap-6 text-sm leading-relaxed ${isLightTheme ? 'text-slate-700' : 'text-slate-300'}`}>
+          <div className={`grid grid-cols-2 gap-6 text-sm leading-relaxed ${isLightTheme ? 'text-slate-700' : 'text-slate-300'}`}>
             {/* Column 1: 能力完成度 */}
             <div className="space-y-3">
               <div className={`rounded-xl border p-3 ${isLightTheme ? 'bg-blue-50 border-blue-200' : 'bg-blue-500/10 border-blue-500/20'}`}>
@@ -992,31 +985,11 @@ const StudentExam: React.FC<StudentExamProps> = ({ user, config, questions, onEx
               </ul>
             </div>
 
-            {/* Column 2: 轻量扣分 */}
+            {/* Column 2: 最终计分 */}
             <div className="space-y-3">
-              <p className={`font-bold ${textPrimaryClass}`}>二、轻量扣分（少量）</p>
-              <ul className={`space-y-2 text-xs ${isLightTheme ? 'text-slate-600' : 'text-slate-400'}`}>
-                <li>• 仅对<b>语法、运行时、命名</b>类错误做少量扣分。</li>
-                <li>• <b>逻辑问题</b>已通过能力完成度体现，不再重复扣分。</li>
-              </ul>
-              <div className={`rounded-lg border p-2.5 text-xs ${isLightTheme ? 'bg-slate-50 border-slate-200' : 'bg-slate-900/50 border-slate-700'}`}>
-                <p className={`font-bold mb-1.5 ${textMutedClass}`}>扣分明细</p>
-                <div className="grid grid-cols-2 gap-x-3 gap-y-0.5">
-                  <span className={textMutedClass}>解析级语法错误</span><span className="text-right">-12</span>
-                  <span className={textMutedClass}>语法小错误</span><span className="text-right">-3</span>
-                  <span className={textMutedClass}>变量使用错误</span><span className="text-right">-5</span>
-                  <span className={textMutedClass}>类型使用错误</span><span className="text-right">-8</span>
-                  <span className={textMutedClass}>命名可读性不足</span><span className="text-right">-2</span>
-                </div>
-              </div>
-            </div>
-
-            {/* Column 3: 最终计分 */}
-            <div className="space-y-3">
-              <p className={`font-bold ${textPrimaryClass}`}>三、最终计分</p>
+              <p className={`font-bold ${textPrimaryClass}`}>二、最终计分</p>
               <div className={`rounded-lg border p-3 text-center text-xs ${isLightTheme ? 'bg-slate-50 border-slate-200' : 'bg-slate-900/50 border-slate-700'}`}>
-                <p className={`font-mono font-bold ${textPrimaryClass}`}>能力得分 − 轻量扣分</p>
-                <p className={`font-mono font-bold ${textPrimaryClass}`}>= 最终得分(0-100)</p>
+                <p className={`font-mono font-bold ${textPrimaryClass}`}>能力得分 = 最终得分(0-100)</p>
                 <p className={`mt-1.5 pt-1.5 border-t ${isLightTheme ? 'border-slate-200' : 'border-slate-700'} ${textMutedClass}`}>
                   实际得分 = (最终得分/100) × 题目分值
                 </p>
@@ -1024,7 +997,7 @@ const StudentExam: React.FC<StudentExamProps> = ({ user, config, questions, onEx
               <div className={`rounded-xl border p-3 text-xs ${isLightTheme ? 'bg-slate-50 border-slate-200' : 'bg-slate-900/50 border-slate-700'}`}>
                 <p className={`font-bold mb-1 ${textMutedClass}`}>举例</p>
                 <p className={`leading-relaxed ${isLightTheme ? 'text-slate-600' : 'text-slate-400'}`}>
-                  一道 25 分的题，能力全部完成（100分），有 1 个语法小错误扣 3 分 → 最终 97 分 → 实际得 97%×25=24.3 分。
+                  一道 25 分的题，能力完成度计算为 80 分 → 实际得 80%×25=20 分。
                 </p>
               </div>
             </div>

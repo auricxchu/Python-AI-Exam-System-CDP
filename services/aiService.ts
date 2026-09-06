@@ -8,8 +8,6 @@ import {
   Difficulty,
   ExamReviewSummary,
   GradingResult,
-  LightDeductionCode,
-  LightDeductionHit,
   Question,
   SkillCompletion,
   SkillRubric
@@ -89,56 +87,6 @@ export const DEDUCTION_RULES: DeductionRule[] = [
 const DEDUCTION_RULE_MAP = Object.fromEntries(
   DEDUCTION_RULES.map((rule) => [rule.code, rule])
 ) as Record<DeductionCode, DeductionRule>;
-
-// ─── New: Lightweight deduction rules (logic removed) ───
-
-const LIGHT_DEDUCTION_CAPS: Record<string, number> = {
-  syntax: 15,
-  runtime: 13,
-  style: 2
-};
-
-export const LIGHT_DEDUCTION_RULES: { code: LightDeductionCode; label: string; category: "syntax" | "runtime" | "style"; weight: number; description: string }[] = [
-  {
-    code: "SYN_PARSE",
-    label: "解析级语法错误",
-    category: "syntax",
-    weight: 12,
-    description: "缩进、括号或代码块结构错误，导致程序整体无法解析。"
-  },
-  {
-    code: "SYN_MINOR",
-    label: "语法小错误",
-    category: "syntax",
-    weight: 3,
-    description: "偶发性手误，如中英文符号混用、单处拼写问题。"
-  },
-  {
-    code: "RUN_VAR",
-    label: "变量使用错误",
-    category: "runtime",
-    weight: 5,
-    description: "变量名拼写错误、变量未定义就使用。"
-  },
-  {
-    code: "RUN_TYPE",
-    label: "类型使用错误",
-    category: "runtime",
-    weight: 8,
-    description: "类型不匹配导致运行失败，如字符串与整数直接相加。"
-  },
-  {
-    code: "STY_NAME",
-    label: "命名可读性不足",
-    category: "style",
-    weight: 2,
-    description: "变量名过于随意，几乎无法体现含义。"
-  }
-];
-
-const LIGHT_DEDUCTION_RULE_MAP = Object.fromEntries(
-  LIGHT_DEDUCTION_RULES.map((rule) => [rule.code, rule])
-) as Record<LightDeductionCode, typeof LIGHT_DEDUCTION_RULES[number]>;
 
 // ─── Rubric inference cache (module scope) ───
 
@@ -286,10 +234,6 @@ type RawSkillGradingResponse = {
   skill_completions?: {
     skillId?: string;
     completion?: number;
-    evidence?: string;
-  }[];
-  light_deductions?: {
-    code?: string;
     evidence?: string;
   }[];
   corrected_answer?: string;
@@ -777,7 +721,7 @@ const skillGradingPrompt = (rubric: SkillRubric[]) => {
     .join("\n");
 
   return `你是一名编程教学评分助手。
-你的任务不是给代码打总分，而是根据给定的评分标准（rubric），判断学生代码对每个能力点的完成程度，并识别轻量级的语法/运行时/风格错误。
+你的任务不是给代码打总分，而是根据给定的评分标准（rubric），判断学生代码对每个能力点的完成程度。
 
 请严格遵循：
 1. 只输出合法 JSON，不要输出 Markdown。
@@ -788,16 +732,9 @@ const skillGradingPrompt = (rubric: SkillRubric[]) => {
    - 0.4~0.6 = 有思路但实现不完整
    - 0.1~0.3 = 仅有初步尝试
    - 0.0 = 完全缺失
-4. 轻量错误只允许使用以下代码（逻辑问题由完成度体现，不要用错误码表达）：
-   - SYN_PARSE: 缩进、括号或代码块结构错误，导致程序整体无法解析
-   - SYN_MINOR: 偶发性手误，如中英文符号混用、单处拼写问题
-   - RUN_VAR: 变量名拼写错误、变量未定义就使用
-   - RUN_TYPE: 类型不匹配导致运行失败
-   - STY_NAME: 变量名过于随意，几乎无法体现含义
-5. 同类错误重复出现只需给一次最具代表性的证据。
-6. 评语必须先肯定，再指出问题，最后给出下一步建议。
-7. 【关键】corrected_answer 必须是修正了所有代码问题的完整代码。如果所有能力点完成度都是 1.0 且无轻量错误，corrected_answer 可与学生原代码相同；否则 corrected_answer 必须与原代码不同，切实修复了完成度不足的能力点所对应的代码问题。
-8. 【关键】feedback.main_issues 必须与扣分项严格对应：若存在完成度 < 1.0 的能力点，必须具体说明哪个能力点不足、不足在哪里；若存在轻量错误，必须指出具体错误。禁止在完成度 < 1.0 时说"完全正确"或"无问题"。
+4. 评语必须先肯定，再指出问题，最后给出下一步建议。
+5. 【关键】corrected_answer 必须是修正了所有未完成能力点的完整代码。如果所有能力点完成度都是 1.0，corrected_answer 可与学生原代码相同；否则 corrected_answer 必须与原代码不同，切实修复完成度不足所对应的问题。
+6. 【关键】feedback.main_issues 必须与能力完成度严格对应：若存在完成度 < 1.0 的能力点，必须具体说明哪个能力点不足、不足在哪里。禁止在完成度 < 1.0 时说"完全正确"或"无问题"。
 
 评分标准（Rubric）：
 ${rubricLines}
@@ -806,9 +743,6 @@ ${rubricLines}
 {
   "skill_completions": [
     { "skillId": "array_iteration", "completion": 1.0, "evidence": "正确使用for循环遍历了列表" }
-  ],
-  "light_deductions": [
-    { "code": "SYN_MINOR", "evidence": "第3行print使用了中文括号" }
   ],
   "corrected_answer": "修正后的完整Python代码",
   "feedback": {
@@ -882,35 +816,9 @@ const normalizeSkillCompletions = (
     });
 };
 
-const normalizeLightDeductions = (
-  raw: RawSkillGradingResponse["light_deductions"] | undefined
-): LightDeductionHit[] => {
-  if (!raw?.length) return [];
-  const seen = new Set<string>();
-  const hits: LightDeductionHit[] = [];
-
-  for (const item of raw) {
-    const code = item.code as LightDeductionCode | undefined;
-    if (!code || !(code in LIGHT_DEDUCTION_RULE_MAP)) continue;
-    if (seen.has(code)) continue;
-    seen.add(code);
-    const rule = LIGHT_DEDUCTION_RULE_MAP[code];
-    hits.push({
-      code,
-      label: rule.label,
-      category: rule.category,
-      weight: rule.weight,
-      evidence: item.evidence?.trim() || "AI 未提供具体证据。"
-    });
-  }
-
-  return hits;
-};
-
 const createSkillResultFromSummary = (
   rubricUsed: SkillRubric[],
   skillCompletions: SkillCompletion[],
-  lightDeductions: LightDeductionHit[],
   summary: { highlights: string; mainIssues: string; nextSteps: string },
   options?: {
     blank?: boolean;
@@ -934,34 +842,16 @@ const createSkillResultFromSummary = (
     skillScore = Math.round((earnedSum / totalRubricScore) * 100);
   }
 
-  // Calculate light deductions
-  const deductionByCategory: Record<string, number> = { syntax: 0, runtime: 0, style: 0 };
-  for (const ded of lightDeductions) {
-    deductionByCategory[ded.category] = (deductionByCategory[ded.category] || 0) + ded.weight;
-  }
-  const cappedDeductions = {
-    syntax: Math.min(deductionByCategory.syntax, LIGHT_DEDUCTION_CAPS.syntax),
-    runtime: Math.min(deductionByCategory.runtime, LIGHT_DEDUCTION_CAPS.runtime),
-    style: Math.min(deductionByCategory.style, LIGHT_DEDUCTION_CAPS.style)
-  };
-  const deductionTotal = cappedDeductions.syntax + cappedDeductions.runtime + cappedDeductions.style;
-  const finalScore = Math.max(0, skillScore - deductionTotal);
+  const finalScore = skillScore;
 
   // Build legacy-compatible fields
   const pathHit = !blank && skillCompletions.some((c) => c.completion > 0);
   const legacyCategoryTotals: Record<DeductionCategory, number> = {
-    syntax: cappedDeductions.syntax,
+    syntax: 0,
     logic: 0,
-    runtime: cappedDeductions.runtime,
-    style: cappedDeductions.style
+    runtime: 0,
+    style: 0
   };
-  const legacyDetectedTags: DeductionHit[] = lightDeductions.map((d) => ({
-    code: (d.code === "SYN_PARSE" ? "SYN_BLOCK" : d.code) as DeductionCode,
-    label: d.label,
-    category: d.category as DeductionCategory,
-    weight: d.weight,
-    evidence: d.evidence
-  }));
 
   return {
     passed: finalScore >= 60,
@@ -975,25 +865,19 @@ const createSkillResultFromSummary = (
     skillCompletions,
     rubricUsed,
     skillScore,
-    lightDeductions,
-    deductionTotal,
-
     // Legacy derived fields
     pathHit,
-    detectedTags: legacyDetectedTags,
+    detectedTags: [],
     scoreBreakdown: {
       rawScore: skillScore,
       finalScore,
-      deductionTotal,
+      deductionTotal: 0,
       floorApplied: false,
       categoryTotals: legacyCategoryTotals
     },
     summary,
     logic_feedback: summary.mainIssues,
-    quality_feedback:
-      lightDeductions.length > 0
-        ? `轻量扣分：${lightDeductions.map((d) => `${d.label}(-${d.weight})`).join("、")}`
-        : "未命中轻量扣分项。",
+    quality_feedback: "评分仅依据能力完成度。",
     suggestion: summary.nextSteps
   };
 };
@@ -1017,14 +901,11 @@ const sanitizeGradingResponse = (
   studentCode: string,
   correctedAnswer: string | undefined,
   skillCompletions: SkillCompletion[],
-  lightDeductions: LightDeductionHit[],
   mainIssues: string
 ): { correctedAnswer: string | undefined; mainIssues: string } => {
   let result = { correctedAnswer, mainIssues };
 
-  const hasDeductions =
-    skillCompletions.some((c) => c.completion < 1.0) ||
-    lightDeductions.length > 0;
+  const hasDeductions = skillCompletions.some((c) => c.completion < 1.0);
 
   if (!hasDeductions) return result;
 
@@ -1056,11 +937,8 @@ const sanitizeGradingResponse = (
       .filter((c) => c.completion < 1.0)
       .map((c) => `${c.skillId}(完成度${Math.round(c.completion * 100)}%)`)
       .join("、");
-    const dedCodes = lightDeductions.map((d) => d.label).join("、");
-
     const parts: string[] = [];
     if (lowSkills) parts.push(`以下能力点未完全达标：${lowSkills}`);
-    if (dedCodes) parts.push(`代码存在以下问题：${dedCodes}`);
     parts.push("请根据以上反馈修改代码后重新提交。");
 
     console.warn(
@@ -1078,7 +956,6 @@ export const createBlankGradingResult = (correctedAnswer?: string): GradingResul
   createSkillResultFromSummary(
     [],
     [],
-    [],
     {
       highlights: "本题暂未作答，暂时没有可评价的亮点。",
       mainIssues: "当前答案为空，系统未检测到有效作答内容。",
@@ -1089,7 +966,6 @@ export const createBlankGradingResult = (correctedAnswer?: string): GradingResul
 
 const createErrorGradingResult = (message: string, detail: string): GradingResult =>
   createSkillResultFromSummary(
-    [],
     [],
     [],
     {
@@ -1126,16 +1002,6 @@ const classifySkillWithGemini = async (
               properties: {
                 skillId: { type: Type.STRING },
                 completion: { type: Type.NUMBER },
-                evidence: { type: Type.STRING }
-              }
-            }
-          },
-          light_deductions: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                code: { type: Type.STRING },
                 evidence: { type: Type.STRING }
               }
             }
@@ -1353,15 +1219,13 @@ export const gradeQuestionWithRubric = async (
   );
   if (cloudRaw) {
     const skillCompletions = normalizeSkillCompletions(cloudRaw.skill_completions, rubric);
-    const lightDeductions = normalizeLightDeductions(cloudRaw.light_deductions);
     const rawMainIssues = cloudRaw.feedback?.main_issues?.trim() || "当前代码还有一些可以继续改进的地方。";
     const sanitized = sanitizeGradingResponse(
-      code, cloudRaw.corrected_answer, skillCompletions, lightDeductions, rawMainIssues
+      code, cloudRaw.corrected_answer, skillCompletions, rawMainIssues
     );
     return createSkillResultFromSummary(
       rubric,
       skillCompletions,
-      lightDeductions,
       {
         highlights: cloudRaw.feedback?.highlights?.trim() || "你已经做出了有效尝试，值得肯定。",
         mainIssues: sanitized.mainIssues,
@@ -1417,15 +1281,13 @@ export const gradeQuestionWithRubric = async (
     }
 
     const skillCompletions = normalizeSkillCompletions(raw.skill_completions, rubric);
-    const lightDeductions = normalizeLightDeductions(raw.light_deductions);
     const rawMainIssues = raw.feedback?.main_issues?.trim() || "当前代码还有一些可以继续改进的地方。";
     const sanitized = sanitizeGradingResponse(
-      code, raw.corrected_answer, skillCompletions, lightDeductions, rawMainIssues
+      code, raw.corrected_answer, skillCompletions, rawMainIssues
     );
     return createSkillResultFromSummary(
       rubric,
       skillCompletions,
-      lightDeductions,
       {
         highlights: raw.feedback?.highlights?.trim() || "你已经做出了有效尝试，值得肯定。",
         mainIssues: sanitized.mainIssues,
@@ -1504,28 +1366,6 @@ export const gradeQuestion = async (
 // Exam review summary (refactored for skill-based grading)
 // ═══════════════════════════════════════════════════════════════
 
-const TAG_WEAKNESS_COPY: Record<string, string> = {
-  SYN_PARSE: "代码结构还不够稳定，缩进或代码块组织需要再练习。",
-  SYN_MINOR: "容易在符号、拼写这类小语法问题上丢分。",
-  SYN_BLOCK: "代码结构还不够稳定，缩进或代码块组织需要再练习。",
-  LOG_MISS: "核心解题步骤偶尔缺失，说明还需要加强题意拆解。",
-  LOG_WRONG: "已经能写出思路，但在公式、边界或条件方向上容易偏掉。",
-  RUN_VAR: "变量名一致性需要再注意，运行时容易因为小手误中断。",
-  RUN_TYPE: "类型转换和输入处理还不够稳定。",
-  STY_NAME: "命名可读性偏弱，后续维护和检查会更吃力。"
-};
-
-const TAG_SUGGESTION_COPY: Record<string, string> = {
-  SYN_PARSE: "先练习缩进、函数定义和代码块结构，再追求复杂逻辑。",
-  SYN_MINOR: "提交前重点检查括号、冒号和关键字拼写。",
-  SYN_BLOCK: "先练习缩进、函数定义和代码块结构，再追求复杂逻辑。",
-  LOG_MISS: "做题时先写出「输入-处理-输出」三步框架，再补充细节。",
-  LOG_WRONG: "多用小样例手算，验证边界和公式方向是否正确。",
-  RUN_VAR: "统一变量命名，运行前从上到下核对变量是否都已定义。",
-  RUN_TYPE: "对输入值先确认类型，必要时显式使用 int()、float() 或 str() 转换。",
-  STY_NAME: "尽量用能表达含义的变量名，减少 a、b、c 这类临时命名。"
-};
-
 export const buildExamReviewSummary = (
   results: Record<string, GradingResult>,
   questions: Question[]
@@ -1588,16 +1428,6 @@ export const buildExamReviewSummary = (
   }
   lowSkills.sort((a, b) => a.avgCompletion - b.avgCompletion);
 
-  // Light deduction frequency
-  const dedCounter = new Map<string, number>();
-  for (const { result } of graded) {
-    for (const ded of result.lightDeductions) {
-      dedCounter.set(ded.code, (dedCounter.get(ded.code) || 0) + 1);
-    }
-  }
-  const sortedDeds = [...dedCounter.entries()].sort((a, b) => b[1] - a[1]);
-  const topDedCodes = sortedDeds.slice(0, 3).map(([code]) => code);
-
   // Build strengths
   const strengths: string[] = [];
   const highCompletionSkills = lowSkills.filter((s) => s.avgCompletion >= 0.7).length;
@@ -1607,9 +1437,6 @@ export const buildExamReviewSummary = (
   }
   if (highScoreTitles.length > 0) {
     strengths.push(`在 ${highScoreTitles.join("、")} 这类题目上，你已经能比较稳定地完成主要逻辑。`);
-  }
-  if (sortedDeds.every(([code]) => code !== "SYN_PARSE" && code !== "SYN_MINOR")) {
-    strengths.push("整体语法基础比较稳定，明显的结构性语法问题不多。");
   }
   if (strengths.length === 0) {
     strengths.push("你已经在每道题上做出了尝试，这本身就是建立编程能力的重要一步。");
@@ -1622,12 +1449,6 @@ export const buildExamReviewSummary = (
       weaknesses.push(`"${skill.desc}"能力点完成度偏低（${Math.round(skill.avgCompletion * 100)}%），需要重点加强。`);
     }
   }
-  for (const code of topDedCodes) {
-    const copy = TAG_WEAKNESS_COPY[code];
-    if (copy && !weaknesses.includes(copy)) {
-      weaknesses.push(copy);
-    }
-  }
   if (weaknesses.length === 0) {
     weaknesses.push("本次没有检测到集中的失分点，说明主要问题更偏向细节波动。");
   }
@@ -1637,12 +1458,6 @@ export const buildExamReviewSummary = (
   for (const skill of lowSkills.slice(0, 2)) {
     if (skill.avgCompletion < 0.7) {
       nextSteps.push(`重点练习"${skill.desc}"相关题目，提升该能力点的熟练度。`);
-    }
-  }
-  for (const code of topDedCodes) {
-    const copy = TAG_SUGGESTION_COPY[code];
-    if (copy && !nextSteps.includes(copy)) {
-      nextSteps.push(copy);
     }
   }
   if (nextSteps.length === 0) {
