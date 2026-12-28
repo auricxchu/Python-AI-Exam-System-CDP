@@ -1,6 +1,6 @@
 # Python AI Exam System / Python 智能考试系统
 
-![Version](https://img.shields.io/badge/version-1.4.1-blue)
+![Version](https://img.shields.io/badge/version-1.6.0-blue)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -37,8 +37,10 @@ A desktop exam system for Python programming courses. Teachers manage question b
 
 - **Teacher Dashboard** — question bank management, exam rules, image upload, AI-assisted question drafting
 - **Student Exam** — countdown timer, question navigation, Monaco code editor, local Python runner (Pyodide), AI grading
+- **No lost answers** — every change is saved on the PC, an interrupted exam can be resumed, sheets are stored before grading starts
+- **Exam records** — public IP, LAN IP, computer name and focus losses for every exam, searchable and exportable
 - **AI Provider Management** — model selector with availability checks, API keys stored server-side via Supabase Edge Functions
-- **Reports** — exam report generation, local export, and cloud upload
+- **Reports** — all exams in one list, AI grading can be repeated, export as Excel table or ZIP
 - **Theme** — light/dark toggle (default light)
 - **Cross-platform** — Windows, macOS, Linux
 
@@ -46,8 +48,10 @@ A desktop exam system for Python programming courses. Teachers manage question b
 
 - **教师端** — 题库管理、试卷规则、图片上传、AI 辅助出题
 - **学生端** — 倒计时、题目导航、Monaco 代码编辑器、本地 Python 运行 (Pyodide)、AI 评分
+- **答案不丢** — 每次改动都存在本机，断电或死机后能接着考；先存答卷，再阅卷
+- **考试记录** — 每场考试记录公网 IP、局域网 IP、电脑名和切屏次数，老师可以搜索、排序、导出
 - **AI 模型管理** — 模型选择与可用性检测，API Key 通过 Supabase Edge Function 保存在服务端
-- **成绩报告** — 考试报告生成、本地导出、云端上传
+- **成绩管理** — 显示全部场次，可以重新评分，可以导出 Excel 表格或打包下载
 - **主题切换** — 黑白主题（默认浅色）
 - **跨平台** — Windows、macOS、Linux
 
@@ -84,27 +88,9 @@ Third-party AI keys (DeepSeek, OpenAI, etc.) are **not** stored in `.env`. After
 
 ### Supabase Setup / Supabase 配置
 
-依次执行 `supabase/sql/` 下的 SQL 文件创建表和存储桶，然后部署 Edge Functions：
+建表、存储桶、服务端函数和权限的完整步骤见 [supabase/README.md](supabase/README.md)，从 1.5 升级的顺序也在里面。
 
-**1. SQL（在 Supabase Dashboard → SQL Editor 中执行）：**
-
-| 顺序 | 文件 | 创建内容 |
-|---|---|---|
-| 1 | `question_bank.sql` | 题库/试卷配置表 |
-| 2 | `exam_reports.sql` | 考试报告记录表 |
-| 3 | `ai_provider_settings.sql` | AI 密钥表 |
-| 4 | `exam_feedbacks.sql` | 反馈工单表 + 反馈存储桶 |
-| 5 | `storage_buckets.sql` | 题目配图 + 报告文件存储桶 |
-
-**2. Edge Functions：**
-
-```bash
-supabase functions deploy admin-get-ai-settings
-supabase functions deploy admin-upsert-ai-settings
-supabase functions deploy ai-proxy
-```
-
-详细说明见 `supabase/README.md`。
+See [supabase/README.md](supabase/README.md) for the tables, storage buckets, edge functions and permissions, and for the order of steps when upgrading from 1.5.
 
 ```bash
 # 3. Start the dev server
@@ -131,6 +117,10 @@ npm run dist
 | Role / 角色 | Password / 密码 |
 |---|---|
 | Teacher / 教师 | `admin` |
+
+Change it before the first exam. The hash of the password can be read by anyone who has the app, so use 16 characters or more.
+
+第一次考试之前要改掉。装了这个软件的人都能读到密码的哈希值，所以请用 16 位以上的密码。
 
 ## License
 

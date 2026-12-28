@@ -3,21 +3,24 @@ import React, { useCallback, useState, useEffect, useRef } from 'react';
 import { Code, GraduationCap, ChevronRight, ChevronLeft, Monitor, Key, Power, AlertCircle, Sun, Moon, Eye, EyeOff, WifiOff, RefreshCw, CheckCircle } from 'lucide-react';
 import TeacherDashboard from './components/TeacherDashboard';
 import StudentExam from './components/StudentExam';
-import { storageService } from './services/storageService';
-import { cloudService } from './services/cloudService';
-import { AiProvider, AiProviderSettings, clearRuntimeAiSettings, clearStoredAiSettings, getAiSettings, getAvailableProviders, setRuntimeAiSettings, testProviderConnection } from './services/aiService';
-import { fetchCloudAiSettings, saveCloudAiSettings } from './services/aiCloudService';
-import { DEFAULT_TEACHER_PASSWORD, hasCustomAdminPassword, verifyAdminPassword } from './services/adminAuthService';
-import { ExamConfig, Question, UserProfile, UpdateStatus } from './types';
+import { AiProvider, AiProviderSettings, normalizeAiSettings } from './services/aiService';
+import { fetchCloudAiSettings, pingCloudProvider, saveCloudAiSettings } from './services/aiCloudService';
+import { AI_PROVIDERS } from './services/aiTypes';
+import { verifyAdminPassword } from './services/adminAuthService';
+import { UpdateStatus } from './types';
 import { Button, Input, ToolbarButton } from './components/ui';
 import Modal from './components/Modal';
 import OpeningScreen, { OPENING_TIMING } from './components/OpeningScreen';
 import UpdateModal from './components/UpdateModal';
 
 import { teacherSessionService } from './services/teacherSessionService';
-import { buildExamQuestions, normalizeExamConfig } from './services/examConfigService';
-import { SUPABASE_URL } from './services/supabaseClient';
-import { useNetworkStatus, isNetworkError } from './hooks/useNetworkStatus';
+import { describePaperProblem, normalizeExamConfig } from './services/examConfigService';
+import { beginExam, canResume, ExamDraft, loadDrafts, recordReconnect } from './services/examSessionService';
+import { FunctionCallError } from './services/functionClient';
+import { getIpc } from './services/electronBridge';
+import { useCloudExamConfig } from './hooks/useCloudExamConfig';
+import { useNetworkStatus } from './hooks/useNetworkStatus';
+import { useStoredExams } from './hooks/useStoredExams';
 import pkg from './package.json';
 
 type AppMode = 'landing' | 'teacher_login' | 'teacher_dash' | 'student_login' | 'student_exam';
@@ -26,21 +29,17 @@ type TeacherLoginForm = HTMLFormElement & {
   password: HTMLInputElement;
 };
 
-type StudentLoginForm = HTMLFormElement & {
-  name: HTMLInputElement;
-  sid: HTMLInputElement;
-  accessKey?: HTMLInputElement;
+const PROVIDER_CHECK_LIFETIME_MS = 10 * 60 * 1000;
+
+const describeStartRefusal = (error: unknown, examTitle: string): string => {
+  if (!(error instanceof FunctionCallError)) return `没能进入考试：${error instanceof Error ? error.message : error}`;
+  switch (error.code) {
+    case 'bad_access_key': return '考试密钥错误，请向监考老师获取。';
+    case 'already_submitted': return `这个学号已经交过《${examTitle}》的答卷，不能再考一次。\n需要重考的话，请找老师。`;
+    case 'no_exam': return '老师还没有准备好试卷。';
+    default: return `服务器没有同意开考（${error.status}：${error.code}）。\n请告诉监考老师。`;
+  }
 };
-
-const LOCAL_RUNTIME_ASSET_PATHS = [
-  'pyodide/pyodide.js',
-  'monaco/vs/loader.js'
-];
-
-const REMOTE_RUNTIME_ASSET_URLS = [
-  "https://cdn.jsdelivr.net/pyodide/v0.25.0/full/pyodide.js",
-  "https://unpkg.com/monaco-editor@0.44.0/min/vs/loader.js"
-];
 
 const APP_VERSION = `v${pkg.version}`;
 
@@ -124,7 +123,8 @@ function getDeviceInfo(): string {
 
 export default function App() {
   const [mode, setMode] = useState<AppMode>('landing');
-  const [config, setConfig] = useState<ExamConfig>(() => normalizeExamConfig(storageService.loadConfig()));
+  const { config, status: configStatus, setConfig, reload: reloadConfig } = useCloudExamConfig();
+  const [examDraft, setExamDraft] = useState<ExamDraft | null>(null);
   const [openingDone, setOpeningDone] = useState(false);
   const [openingVariant, setOpeningVariant] = useState<'full' | 'lite'>(() => (
     localStorage.getItem(OPENING_SEEN_KEY) === '1' ? 'lite' : 'full'
@@ -138,7 +138,7 @@ export default function App() {
   // UI State for Modals
   const [errorModalOpen, setErrorModalOpen] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
-  const [isCheckingNet, setIsCheckingNet] = useState(false);
+  const [isStarting, setIsStarting] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [aiProvider, setAiProvider] = useState<AiProvider>(() => {
     const stored = localStorage.getItem('app_ai_provider') as AiProvider | null;
@@ -155,10 +155,7 @@ export default function App() {
   const [isCheckingProviders, setIsCheckingProviders] = useState(false);
   const modelWheelRef = useRef<HTMLDivElement | null>(null);
   const aiProviderRef = useRef<AiProvider>(aiProvider);
-  const [aiGuardOpen, setAiGuardOpen] = useState(false);
-  const [aiGuardNextMode, setAiGuardNextMode] = useState<AppMode | null>(null);
-  const [aiGuardMessage, setAiGuardMessage] = useState("");
-  const [apiSettings, setApiSettings] = useState<AiProviderSettings>(() => getAiSettings());
+  const [apiSettings, setApiSettings] = useState<AiProviderSettings>(() => normalizeAiSettings());
   const [isCheckingTeacherLogin, setIsCheckingTeacherLogin] = useState(false);
 
 
@@ -172,7 +169,6 @@ export default function App() {
   const [updateReleaseDate, setUpdateReleaseDate] = useState('');
   const modeRef = useRef<AppMode>(mode);
   const pendingUpdateRef = useRef<{ version: string; forced: boolean; releaseNotes?: string; releaseDate?: string } | null>(null);
-  const initialUpdateCheckStartedRef = useRef(false);
   const updateCheckSourceRef = useRef<'auto' | 'manual' | null>(null);
   const autoDismissTimerRef = useRef<number | null>(null);
 
@@ -292,14 +288,6 @@ export default function App() {
     };
   }, []);
 
-  // Helper: get ipcRenderer in Electron (check for our aliased require)
-  const getIpc = (): any => {
-    const electronRequire = (window as any).electronRequire || (window as any).require;
-    if (!electronRequire) return null;
-    const { ipcRenderer } = electronRequire('electron');
-    return ipcRenderer || null;
-  };
-
   // Update action handlers
   const checkTimeoutRef = useRef<number | null>(null);
 
@@ -369,34 +357,8 @@ export default function App() {
     setUpdateStatus('idle');
   };
 
-  // Student State
-  const [studentUser, setStudentUser] = useState<UserProfile | null>(null);
-  const [examQuestions, setExamQuestions] = useState<Question[]>([]);
-
-  // Global network status
   const { isOnline } = useNetworkStatus();
-  const [configSyncStatus, setConfigSyncStatus] = useState<'idle' | 'loading' | 'synced' | 'offline' | 'error'>('idle');
-
-  // Sync config from cloud on load
-  useEffect(() => {
-    const syncConfig = async () => {
-        setConfigSyncStatus('loading');
-        if (!navigator.onLine) {
-          console.warn("App: Device is offline, skipping cloud config sync");
-          setConfigSyncStatus('offline');
-          return;
-        }
-        const cloudConfig = await cloudService.fetchExamConfig();
-        if (cloudConfig) {
-            console.log("App: Synced exam config from cloud");
-            setConfig(normalizeExamConfig(cloudConfig));
-            setConfigSyncStatus('synced');
-        } else {
-            setConfigSyncStatus('error');
-        }
-    };
-    syncConfig();
-  }, []);
+  const { waitingSheets, hasUnfinishedExam } = useStoredExams(mode !== 'student_exam');
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -439,20 +401,12 @@ export default function App() {
     aiProviderRef.current = aiProvider;
   }, [aiProvider]);
 
-  useEffect(() => {
-    const handleStorage = () => {
-      setApiSettings(getAiSettings());
-    };
-    window.addEventListener('storage', handleStorage);
-    return () => window.removeEventListener('storage', handleStorage);
-  }, []);
-
-  const providerOptions: { id: AiProvider; label: string; desc: string }[] = [
-    { id: 'deepseek', label: 'Deepseek', desc: 'deepseek-chat' },
-    { id: 'openai', label: 'OpenAI', desc: 'gpt-4o-mini' },
-    { id: 'qwen', label: '通义千问', desc: 'qwen-plus' },
-    { id: 'moonshot', label: 'Moonshot', desc: 'moonshot-v1-8k' },
-    { id: 'gemini', label: 'Gemini', desc: 'gemini-1.5-flash' }
+  const providerOptions: { id: AiProvider; label: string }[] = [
+    { id: 'deepseek', label: 'Deepseek' },
+    { id: 'openai', label: 'OpenAI' },
+    { id: 'qwen', label: '通义千问' },
+    { id: 'moonshot', label: 'Moonshot' },
+    { id: 'gemini', label: 'Gemini' }
   ];
 
   const modelSelectorCopy = {
@@ -468,46 +422,68 @@ export default function App() {
   };
 
 
-  const checkProviders = async () => {
-    if (isCheckingProviders) return;
+  // Every check is a real request to the AI services, so the result is kept for a while.
+  const providerCheckRef = useRef({ running: false, finishedAt: 0 });
+  const checkProviders = useCallback(async () => {
+    if (providerCheckRef.current.running) return;
+    providerCheckRef.current.running = true;
     setIsCheckingProviders(true);
-    const targets: AiProvider[] = ['deepseek', 'openai', 'qwen', 'moonshot', 'gemini'];
-    setProviderStatus(prev => {
-      const next = { ...prev };
-      targets.forEach(key => { next[key] = 'checking'; });
-      return next;
-    });
-
-    await Promise.allSettled(
-      targets.map(async (key) => {
-        const ok = await testProviderConnection(key);
-        setProviderStatus(prev => ({
-          ...prev,
-          [key]: ok ? 'ok' : 'fail'
-        }));
+    setProviderStatus({ deepseek: 'checking', openai: 'checking', qwen: 'checking', moonshot: 'checking', gemini: 'checking' });
+    await Promise.all(
+      AI_PROVIDERS.map(async (provider) => {
+        const ok = await pingCloudProvider(provider);
+        setProviderStatus((previous) => ({ ...previous, [provider]: ok ? 'ok' : 'fail' }));
       })
     );
-
+    providerCheckRef.current = { running: false, finishedAt: Date.now() };
     setIsCheckingProviders(false);
-  };
-
-  const handleSaveApiSettings = async (draftSettings: AiProviderSettings = apiSettings) => {
-    const next = setRuntimeAiSettings(draftSettings);
-    setApiSettings(next);
-    const cloudResult = await saveCloudAiSettings(next);
-    if (!cloudResult.success) {
-      return cloudResult;
-    }
-    clearStoredAiSettings();
-    checkProviders();
-    return cloudResult;
-  };
+  }, []);
 
   useEffect(() => {
-    if (mode === 'landing') {
-      checkProviders();
+    if (mode === 'landing' && Date.now() - providerCheckRef.current.finishedAt > PROVIDER_CHECK_LIFETIME_MS) {
+      void checkProviders();
     }
-  }, [mode]);
+  }, [mode, checkProviders]);
+
+  // The model this computer has selected, or another one that answers when it does not.
+  const getWorkingProvider = (): AiProvider =>
+    providerStatus[aiProvider] === 'fail'
+      ? AI_PROVIDERS.find((provider) => providerStatus[provider] === 'ok') ?? aiProvider
+      : aiProvider;
+
+  const handleSaveApiSettings = async (changes: Parameters<typeof saveCloudAiSettings>[0]) => {
+    await saveCloudAiSettings(changes);
+    setApiSettings(normalizeAiSettings(await fetchCloudAiSettings()));
+    void checkProviders();
+  };
+
+  // Look for an update once at the start. It only shows up when there is one.
+  useEffect(() => {
+    // Versions before 1.6 kept a copy of the whole paper on every computer.
+    localStorage.removeItem('pyexam_config');
+    localStorage.removeItem('cloud_exam_config_backup');
+    const ipc = getIpc();
+    if (!ipc) return;
+    updateCheckSourceRef.current = 'auto';
+    ipc.send('check-for-update');
+  }, []);
+
+  // The login page always shows the current exam, also when the app has been open for hours.
+  useEffect(() => {
+    if (mode !== 'student_login') return;
+    let timer: number | undefined;
+    let cancelled = false;
+    const refresh = () => {
+      reloadConfig().catch(() => {
+        if (!cancelled) timer = window.setTimeout(refresh, 5_000);
+      });
+    };
+    refresh();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [mode, reloadConfig]);
 
   const scrollModelWheel = (direction: 'left' | 'right') => {
     const el = modelWheelRef.current;
@@ -596,42 +572,6 @@ export default function App() {
     scrollModelWheelToProvider(aiProviderRef.current, 'auto');
   }, [mode]);
 
-  const getAiAvailability = () => {
-    const available = getAvailableProviders();
-    if (!available.includes(aiProviderRef.current)) {
-      return { ok: false, reason: '当前选中的 AI 模型未配置或不可用。' };
-    }
-    if (providerStatus[aiProviderRef.current] === 'fail') {
-      return { ok: false, reason: '当前选中的 AI 模型不可用。' };
-    }
-    return { ok: true, reason: '' };
-  };
-
-const requestEnterMode = (nextMode: AppMode) => {
-    if (nextMode !== 'student_login' && nextMode !== 'teacher_login') {
-      setMode(nextMode);
-      return;
-    }
-    const { ok, reason } = getAiAvailability();
-    if (ok) {
-      setMode(nextMode);
-      return;
-    }
-    setAiGuardNextMode(nextMode);
-    setAiGuardMessage(`${reason}这可能导致批改或生成功能不可用，确定继续吗？`);
-    setAiGuardOpen(true);
-  };
-
-  const confirmEnterMode = () => {
-    if (aiGuardNextMode) {
-      setMode(aiGuardNextMode);
-    }
-    setAiGuardNextMode(null);
-    setAiGuardOpen(false);
-  };
-
-  
-
   const toggleTheme = () => {
     setTheme(prev => (prev === 'light' ? 'dark' : 'light'));
   };
@@ -642,72 +582,20 @@ const requestEnterMode = (nextMode: AppMode) => {
     setErrorModalOpen(true);
   };
 
-  const checkRuntimeAssets = async () => {
-    const probe = async (url: string, init?: RequestInit) => {
-      try {
-        const response = await fetch(url, init);
-        return init?.mode === 'no-cors' ? true : response.ok;
-      } catch (error) {
-        console.warn("Runtime asset probe failed:", url, error);
-        return false;
-      }
-    };
-
-    const localChecks = await Promise.all(
-      LOCAL_RUNTIME_ASSET_PATHS.map((assetPath) =>
-        probe(new URL(assetPath, window.location.href).toString(), { method: 'HEAD' })
-      )
-    );
-
-    if (localChecks.every(Boolean)) {
-      return true;
-    }
-
-    const remoteChecks = await Promise.all(
-      REMOTE_RUNTIME_ASSET_URLS.map((url) => probe(url, { method: 'HEAD', mode: 'no-cors' }))
-    );
-
-    if (!remoteChecks.every(Boolean)) return false;
-
-    // Check Supabase backend reachability if configured
-    if (SUPABASE_URL) {
-      const supabaseOk = await probe(SUPABASE_URL, { method: 'HEAD', mode: 'no-cors' });
-      if (!supabaseOk) return false;
-    }
-
-    return true;
+  // Goes up when somebody leaves a login page. A login that is still waiting for the server then no longer counts.
+  const loginVisit = useRef(0);
+  const leaveLogin = () => {
+    loginVisit.current += 1;
+    setMode('landing');
   };
-
-  const verifyLocalIntegrity = async () => {
-    try {
-      storageService.loadConfig();
-      return true;
-    } catch (e) {
-      console.error('Integrity check failed', e);
-      return false;
-    }
-  };
-
-  const runOpeningInit = async () => {
-    await Promise.allSettled([
-      checkRuntimeAssets(),
-      checkProviders(),
-      verifyLocalIntegrity()
-    ]);
-
-    // Trigger update check during opening (silent — only shows modal if update available)
-    if (!initialUpdateCheckStartedRef.current) {
-      initialUpdateCheckStartedRef.current = true;
-      const ipc = getIpc();
-      if (ipc) {
-        updateCheckSourceRef.current = 'auto';
-        ipc.send('check-for-update');
-      }
-    }
+  const trackVisit = () => {
+    const visit = loginVisit.current;
+    return () => loginVisit.current !== visit;
   };
 
   const handleTeacherLogin = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    const hasLeft = trackVisit();
     const form = e.currentTarget as TeacherLoginForm;
     const pwd = form.password.value.trim();
     if (!pwd) {
@@ -717,127 +605,122 @@ const requestEnterMode = (nextMode: AppMode) => {
 
     setIsCheckingTeacherLogin(true);
     try {
-      const cloudConfig = await cloudService.fetchExamConfig();
-      const activeConfig = cloudConfig || config;
-      const requiresCloudValidation = hasCustomAdminPassword(activeConfig);
-
-      if (requiresCloudValidation && !cloudConfig) {
-        if (!navigator.onLine) {
-          showAppAlert('网络连接已断开。\n\n当前教师端密码已切换为云端验证，需要联网才能登录。\n请检查网络连接后重试。');
-        } else {
-          showAppAlert('当前教师端密码已切换为云端验证，但系统暂时无法拉取云端配置。\n请检查网络或稍后重试。');
-        }
+      // The back office only opens with the current data. Working on an old copy would overwrite newer questions.
+      const cloudConfig = await reloadConfig();
+      const isCorrect = await verifyAdminPassword(pwd, cloudConfig);
+      if (hasLeft()) return;
+      if (!isCorrect) {
+        showAppAlert('管理密码错误，请重试。');
         return;
       }
-
-      const verified = await verifyAdminPassword(pwd, activeConfig);
-      if (!verified) {
-        showAppAlert(`管理密码错误，请重试。${!requiresCloudValidation ? `\n当前仍在使用初始本地密码：${DEFAULT_TEACHER_PASSWORD}` : ''}`);
-        return;
-      }
-
       teacherSessionService.remember(pwd);
-      if (cloudConfig) {
-        setConfig(normalizeExamConfig(cloudConfig));
+      if (!cloudConfig) setConfig(normalizeExamConfig());
+      try {
+        setApiSettings(normalizeAiSettings(await fetchCloudAiSettings()));
+      } catch (error) {
+        console.error('AI settings could not be read:', error);
+        if (!hasLeft()) showAppAlert('AI 接口设置没有读出来，其他功能不受影响。\n需要改 AI 设置的话，请退出后重新登录。');
       }
-      const cloudAiSettings = await fetchCloudAiSettings();
-      if (cloudAiSettings) {
-        setApiSettings(setRuntimeAiSettings(cloudAiSettings));
-        clearStoredAiSettings();
-      }
-      setMode('teacher_dash');
+      if (hasLeft()) teacherSessionService.clear();
+      else setMode('teacher_dash');
+    } catch {
+      if (!hasLeft()) showAppAlert('读不到云端数据，暂时不能进入后台。\n请检查网络，稍后再试。');
     } finally {
       setIsCheckingTeacherLogin(false);
     }
   };
 
+  const enterExam = async (studentName: string, studentId: string, accessKey: string) => {
+    const hasLeft = trackVisit();
+    const unfinished = (await loadDrafts()).find((draft) => draft.studentId === studentId && canResume(draft));
+    // undefined: the cloud did not answer. null: there is no exam.
+    const current = await reloadConfig().catch(() => undefined);
+    if (hasLeft()) return;
+
+    const requiredKey = current?.accessKey?.trim();
+    if (requiredKey && accessKey !== requiredKey) {
+      showAppAlert('考试密钥错误，请向监考老师获取。');
+      return;
+    }
+
+    if (unfinished && (current === undefined || current?.examTitle.trim() === unfinished.examTitle)) {
+      if (unfinished.studentName !== studentName) {
+        showAppAlert(`学号 ${studentId} 在这台电脑上有一场没做完的考试，登记的姓名是“${unfinished.studentName}”。\n是同一个人的话，请照这个姓名再填一次；不是的话，请检查学号。`);
+        return;
+      }
+      recordReconnect(unfinished, Math.round((Date.now() - unfinished.savedAt) / 1000));
+      setExamDraft(unfinished);
+      setMode('student_exam');
+      return;
+    }
+
+    if (!current) {
+      showAppAlert(current === null
+        ? '老师还没有准备好试卷。'
+        : '读不到最新的试卷，暂时不能开考。\n请检查网络，稍后再试；一直不行就告诉监考老师。');
+      return;
+    }
+    const problem = describePaperProblem(current);
+    if (problem) {
+      showAppAlert(`试卷有问题，暂时不能开考。\n${problem}\n请告诉老师。`);
+      return;
+    }
+
+    try {
+      const draft = await beginExam(current, { studentId, studentName }, accessKey, getWorkingProvider());
+      if (hasLeft()) return;
+      setExamDraft(draft);
+      setMode('student_exam');
+    } catch (error) {
+      console.error('The exam could not start:', error);
+      if (!hasLeft()) showAppAlert(describeStartRefusal(error, current.examTitle));
+    }
+  };
+
   const handleStudentStart = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    const form = e.currentTarget as StudentLoginForm;
-    const name = form.name.value.trim();
-    const sid = form.sid.value.trim();
-    const accessKey = form.accessKey?.value;
-
-    // Validate Student ID (Must be 11 digits)
+    // Not form.accessKey: without that field it is a built-in property of the form itself.
+    const fields = new FormData(e.currentTarget);
+    const read = (field: string) => String(fields.get(field) ?? '').trim();
+    const name = read('name');
+    const sid = read('sid');
+    if (!name) {
+      showAppAlert('请填写姓名。');
+      return;
+    }
     if (!/^\d{11}$/.test(sid)) {
-        showAppAlert("学号格式错误：必须为11位数字。");
-        return;
+      showAppAlert('学号格式错误：必须为11位数字。');
+      return;
     }
 
-    // Check Access Key if configured
-    if (config.accessKey && config.accessKey.trim() !== "") {
-        if (accessKey !== config.accessKey) {
-            showAppAlert("考试密钥错误，请向监考老师获取。");
-            return;
-        }
-    }
-
-    if (name && sid) {
-      if (!navigator.onLine) {
-        showAppAlert("网络连接已断开。\n\n系统检测到当前设备未连接互联网，无法进入考试。\n请连接网络后重试。");
-        return;
-      }
-
-      setIsCheckingNet(true);
-      const [isLocalReady, isOnline] = await Promise.all([
-          verifyLocalIntegrity(),
-          checkRuntimeAssets(),
-          new Promise(r => setTimeout(r, 800))
-      ]);
-      setIsCheckingNet(false);
-
-      if (!isLocalReady) {
-          showAppAlert("本地运行环境检查失败。\n\n系统无法读取当前考试配置或基础运行数据。\n请重新安装程序，或联系管理员检查本地文件是否完整。");
-          return;
-      }
-
-      if (!isOnline) {
-          showAppAlert("网络连接检测失败。\n\n系统无法连接到必要的资源服务器，本系统需要在线加载运行环境和编辑器资源。\n请确认设备已连接互联网后重试。");
-          return;
-      }
-
-      setStudentUser({ name, studentId: sid, joinedAt: new Date().toISOString() });
-      const questions = buildExamQuestions(config);
-      if (questions.length === 0) {
-        showAppAlert(config.assemblyMode === 'manual' ? "组卷失败：当前试卷还没有选择题目，请联系老师。" : "组卷失败：题库题目不足，请联系老师。");
-        return;
-      }
-      setExamQuestions(questions);
-      setMode('student_exam');
+    setIsStarting(true);
+    try {
+      await enterExam(name, sid, read('accessKey'));
+    } finally {
+      setIsStarting(false);
     }
   };
 
   const handleSystemExit = () => {
-    // Check if we are in Electron environment (check for our aliased require)
-    const electronRequire = (window as any).electronRequire || (window as any).require;
-    
-    if (electronRequire) {
-      try {
-        const { ipcRenderer } = electronRequire('electron');
-        ipcRenderer.send('app-exit');
-      } catch (e) {
-        console.error("Failed to quit app", e);
-        window.close();
-      }
-    } else {
-      // Browser environment fallback
-      showAppAlert("这是网页预览模式，无法关闭窗口。\n在打包后的应用中将直接退出系统。");
-    }
+    const ipc = getIpc();
+    if (ipc) ipc.send('app-exit');
+    else showAppAlert('这是网页预览模式，无法关闭窗口。\n在打包后的应用中将直接退出系统。');
   };
 
-  if (mode === 'teacher_dash') {
+  if (mode === 'teacher_dash' && config) {
     return (
       <TeacherDashboard
         config={config}
         onUpdateConfig={setConfig}
+        onReloadConfig={reloadConfig}
         onExit={() => {
           teacherSessionService.clear();
-          clearRuntimeAiSettings();
+          setApiSettings(normalizeAiSettings());
           setMode('landing');
         }}
         theme={theme}
         onToggleTheme={toggleTheme}
-        aiProvider={aiProvider}
+        aiProvider={getWorkingProvider()}
         apiSettings={apiSettings}
         providerStatus={providerStatus}
         isCheckingProviders={isCheckingProviders}
@@ -847,17 +730,17 @@ const requestEnterMode = (nextMode: AppMode) => {
     );
   }
 
-  if (mode === 'student_exam' && studentUser) {
+  if (mode === 'student_exam' && examDraft) {
     return (
-      <StudentExam 
-        user={studentUser} 
-        config={config} 
-        questions={examQuestions} 
-        onExit={() => setMode('landing')} 
-        onSystemExit={handleSystemExit}
+      <StudentExam
+        key={examDraft.sessionId}
+        draft={examDraft}
+        onExit={() => {
+          setExamDraft(null);
+          setMode('landing');
+        }}
         theme={theme}
         onToggleTheme={toggleTheme}
-        aiProvider={aiProvider}
       />
     );
   }
@@ -868,7 +751,6 @@ const requestEnterMode = (nextMode: AppMode) => {
         <OpeningScreen
           theme={theme}
           variant={openingVariant}
-          onInit={runOpeningInit}
           onComplete={handleOpeningComplete}
         />
       )}
@@ -921,6 +803,12 @@ const requestEnterMode = (nextMode: AppMode) => {
             系统检测到网络连接已中断。<br />
             考试需要联网才能进入，AI 评分和云端同步功能需要网络连接。<br />
             请检查网络连接后重试。
+            {waitingSheets > 0 && (
+              <>
+                <br />
+                <b>这台电脑上还有 {waitingSheets} 份答卷没有交上去，联网后会自动上交，请不要关机。</b>
+              </>
+            )}
           </p>
           <button
             onClick={handleSystemExit}
@@ -972,19 +860,11 @@ const requestEnterMode = (nextMode: AppMode) => {
         </div>
       </Modal>
 
-      <Modal
-        isOpen={aiGuardOpen}
-        onClose={() => setAiGuardOpen(false)}
-        title="AI 模型不可用"
-        footer={
-          <>
-            <Button variant="secondary" onClick={() => setAiGuardOpen(false)}>取消</Button>
-            <Button onClick={confirmEnterMode}>继续</Button>
-          </>
-        }
-      >
-        <p className="text-slate-300 whitespace-pre-wrap leading-relaxed">{aiGuardMessage}</p>
-      </Modal>
+      {waitingSheets > 0 && openingDone && (
+        <div data-testid="waiting-sheets" className="fixed top-4 left-4 z-40 px-4 py-2 rounded-lg text-xs font-medium bg-amber-500 text-white shadow-lg">
+          这台电脑上还有 {waitingSheets} 份答卷没有交上去，正在自动重试，请不要关机。
+        </div>
+      )}
 
       <div
         key={`landing-${landingAnimKey}`}
@@ -1069,7 +949,7 @@ const requestEnterMode = (nextMode: AppMode) => {
 
                   <div className="model-picker__meta">
                     <span className="model-picker__meta-name">
-                      {apiSettings[aiProvider]?.model || providerOptions.find(option => option.id === aiProvider)?.desc}
+                      {providerOptions.find(option => option.id === aiProvider)?.label}
                     </span>
                     <span className="model-picker__meta-status">
                       {modelSelectorCopy.availability} / {providerStatus[aiProvider] === 'ok'
@@ -1085,7 +965,7 @@ const requestEnterMode = (nextMode: AppMode) => {
               </div>
               <div className="landing-reveal landing-delay-5 grid md:grid-cols-2 gap-4 sm:gap-6 md:gap-8 w-full max-w-4xl" style={{ marginBottom: 'var(--landing-card-grid-mb)' }}>
                 <button
-                  onClick={() => requestEnterMode('student_login')}
+                  onClick={() => setMode('student_login')}
                   className="group relative bg-slate-900/40 hover:bg-slate-800/60 border border-slate-700/50 hover:border-blue-500/50 rounded-2xl transition-all duration-300 hover:shadow-2xl hover:shadow-blue-900/20 text-left overflow-hidden backdrop-blur-sm" style={{ padding: 'var(--landing-card-padding)' }}
                 >
                   <div className="flex justify-between items-start mb-4 sm:mb-8">
@@ -1102,7 +982,7 @@ const requestEnterMode = (nextMode: AppMode) => {
                 </button>
 
                 <button
-                  onClick={() => requestEnterMode('teacher_login')}
+                  onClick={() => setMode('teacher_login')}
                   className="group relative bg-slate-900/40 hover:bg-slate-800/60 border border-slate-700/50 hover:border-purple-500/50 rounded-2xl transition-all duration-300 hover:shadow-2xl hover:shadow-purple-900/20 text-left overflow-hidden backdrop-blur-sm" style={{ padding: 'var(--landing-card-padding)' }}
                 >
                   <div className="flex justify-between items-start mb-4 sm:mb-8">
@@ -1158,7 +1038,7 @@ const requestEnterMode = (nextMode: AppMode) => {
                   </div>
                   <div className="flex items-center gap-2">
                     <span className="w-2 h-2 rounded-full bg-blue-500"></span>
-                    支持本地与云端数据同步
+                    题库和成绩都保存在云端
                   </div>
                   <div className="flex items-center gap-2">
                     <span className="w-2 h-2 rounded-full bg-blue-500"></span>
@@ -1191,7 +1071,7 @@ const requestEnterMode = (nextMode: AppMode) => {
                     </div>
                   </div>
                   <div className="flex gap-3 pt-2">
-                    <Button type="button" variant="secondary" onClick={() => setMode('landing')} className="flex-1 min-w-[140px]">返回</Button>
+                    <Button type="button" variant="secondary" onClick={leaveLogin} className="flex-1 min-w-[140px]">返回</Button>
                     <Button type="submit" isLoading={isCheckingTeacherLogin} disabled={isCheckingTeacherLogin} className="flex-1 min-w-[140px]">进入后台</Button>
                   </div>
                 </form>
@@ -1214,8 +1094,20 @@ const requestEnterMode = (nextMode: AppMode) => {
                     <h2 className="text-2xl font-bold text-white">考生登录</h2>
                   </div>
                 </div>
-                <div className="text-slate-300 text-lg font-semibold">{config.examTitle}</div>
-                <p className="text-xs text-slate-500 mt-1">考试时长: {config.duration} 分钟</p>
+                {config ? (
+                  <>
+                    <div className="text-slate-300 text-lg font-semibold" data-testid="exam-title">{config.examTitle}</div>
+                    <p className="text-xs text-slate-500 mt-1">考试时长: {config.duration} 分钟</p>
+                  </>
+                ) : (
+                  <div className="text-slate-400 text-sm" data-testid="exam-missing">
+                    {configStatus === 'loading'
+                      ? '正在读取考试信息…'
+                      : configStatus === 'empty'
+                        ? '老师还没有准备好试卷。'
+                        : '读不到考试信息，正在重试。请检查网络。'}
+                  </div>
+                )}
                 <div className="mt-6 space-y-3 text-xs text-slate-400">
                   <div className="flex items-center gap-2">
                     <span className="w-2 h-2 rounded-full bg-blue-500"></span>
@@ -1229,16 +1121,25 @@ const requestEnterMode = (nextMode: AppMode) => {
                     <span className="w-2 h-2 rounded-full bg-blue-500"></span>
                     进入后请勿退出应用
                   </div>
+                  <div className="flex items-center gap-2" data-testid="ip-notice">
+                    <span className="w-2 h-2 rounded-full bg-blue-500"></span>
+                    本场考试会记录 IP 和设备信息
+                  </div>
                 </div>
               </div>
               <div style={{ padding: 'var(--login-card-padding)' }}>
                 <div className="text-sm font-semibold text-slate-300 mb-6 flex items-center gap-2">
                   <Key className="w-4 h-4 text-blue-400" /> 资料填写
                 </div>
+                {hasUnfinishedExam && (
+                  <p className="mb-4 rounded-lg border border-blue-500/40 bg-blue-500/10 px-3 py-2 text-xs leading-relaxed text-blue-300" data-testid="resume-hint">
+                    这台电脑上有一份没交的答卷，用原来的姓名和学号登录就能接着考。
+                  </p>
+                )}
                 <form onSubmit={handleStudentStart} className="space-y-4">
                   <Input name="name" label="姓名" placeholder="请输入姓名" required />
                   <Input name="sid" label="学号" placeholder="请输入11位学号" required maxLength={11} />
-                  {config.accessKey && config.accessKey.trim() !== "" && (
+                  {config?.accessKey?.trim() && (
                     <div className="w-full">
                       <label className="block text-slate-400 text-xs mb-1.5 font-medium">考试密钥</label>
                       <div className="relative">
@@ -1261,9 +1162,9 @@ const requestEnterMode = (nextMode: AppMode) => {
                     </div>
                   )}
                   <div className="flex gap-3 pt-4">
-                    <Button type="button" variant="secondary" onClick={() => setMode('landing')} className="flex-1 min-w-[140px]">返回</Button>
-                    <Button type="submit" className="flex-1 whitespace-nowrap min-w-[140px]" isLoading={isCheckingNet}>
-                      {isCheckingNet ? "正在准备环境..." : "开始考试"}
+                    <Button type="button" variant="secondary" onClick={leaveLogin} className="flex-1 min-w-[140px]">返回</Button>
+                    <Button type="submit" className="flex-1 whitespace-nowrap min-w-[140px]" isLoading={isStarting}>
+                      {isStarting ? '正在进入考试…' : '开始考试'}
                     </Button>
                   </div>
                 </form>

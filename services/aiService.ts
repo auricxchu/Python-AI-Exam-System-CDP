@@ -1,10 +1,5 @@
-import { GoogleGenAI, Type } from "@google/genai";
-import { isNetworkError } from "../hooks/useNetworkStatus";
 import {
   DeductionCategory,
-  DeductionCode,
-  DeductionHit,
-  DeductionRule,
   Difficulty,
   ExamReviewSummary,
   GradingResult,
@@ -12,195 +7,38 @@ import {
   SkillCompletion,
   SkillRubric
 } from "../types";
-import { pingCloudProvider, requestCloudJsonText, isCloudAiProxyEnabled } from "./aiCloudService";
+import { requestCloudJsonText } from "./aiCloudService";
 import { AI_PROVIDERS, AiProvider, AiProviderConfig, AiProviderSettings } from "./aiTypes";
 
-type ProviderStatus = "ok" | "fail";
-
-const hasKey = (val?: string) => !!val && val.trim().length > 0;
 export type { AiProvider, AiProviderConfig, AiProviderSettings } from "./aiTypes";
 
-const AI_SETTINGS_STORAGE_KEY = "app_ai_settings";
-let runtimeAiSettings: AiProviderSettings | null = null;
-
-// ─── Legacy deduction constants (kept for backward compat) ───
-
-const DEDUCTION_CAPS: Record<DeductionCategory, number> = {
-  syntax: 20,
-  logic: 70,
-  runtime: 8,
-  style: 2
-};
-
-export const DEDUCTION_RULES: DeductionRule[] = [
-  {
-    code: "SYN_MINOR",
-    label: "语法小错误",
-    category: "syntax",
-    weight: 8,
-    description: "偶发性手误，如中英文符号混用、单处拼写问题，不影响整体逻辑理解。"
-  },
-  {
-    code: "SYN_BLOCK",
-    label: "结构性语法错误",
-    category: "syntax",
-    weight: 12,
-    description: "缩进、函数定义或代码块结构错误，导致程序整体无法解析。"
-  },
-  {
-    code: "LOG_MISS",
-    label: "核心逻辑缺失",
-    category: "logic",
-    weight: 50,
-    description: "缺少题目要求的关键处理路径，如关键循环、判断或计算步骤。"
-  },
-  {
-    code: "LOG_WRONG",
-    label: "逻辑方向偏差",
-    category: "logic",
-    weight: 20,
-    description: "有逻辑尝试，但边界、公式或条件方向写偏。"
-  },
-  {
-    code: "RUN_VAR",
-    label: "变量使用错误",
-    category: "runtime",
-    weight: 3,
-    description: "变量名拼写错误、变量未定义就使用。"
-  },
-  {
-    code: "RUN_TYPE",
-    label: "类型使用错误",
-    category: "runtime",
-    weight: 5,
-    description: "类型不匹配导致运行失败，如字符串与整数直接相加。"
-  },
-  {
-    code: "STY_NAME",
-    label: "命名可读性不足",
-    category: "style",
-    weight: 2,
-    description: "变量名过于随意，几乎无法体现含义。"
-  }
-];
-
-const DEDUCTION_RULE_MAP = Object.fromEntries(
-  DEDUCTION_RULES.map((rule) => [rule.code, rule])
-) as Record<DeductionCode, DeductionRule>;
-
-// ─── Rubric inference cache (module scope) ───
-
-const rubricCache = new Map<string, SkillRubric[]>();
-
-const rubricCacheKey = (title: string, description: string): string => {
-  return `${title}::${description}`;
-};
+// The keys stay on the server, so every AI call goes through the "ai-proxy" function.
 
 // ─── AI provider config ───
 
 const defaultProviderModels: Record<AiProvider, string> = {
-  deepseek: "deepseek-chat",
+  deepseek: "deepseek-flash",
   gemini: process.env.GEMINI_MODEL || "gemini-1.5-flash",
   openai: process.env.OPENAI_MODEL || "gpt-4o-mini",
   qwen: process.env.QWEN_MODEL || "qwen-plus",
   moonshot: process.env.MOONSHOT_MODEL || "moonshot-v1-8k"
 };
 
-const buildDefaultSettings = (): AiProviderSettings => {
-  return {
-    deepseek: { apiKey: "", model: defaultProviderModels.deepseek },
-    gemini: { apiKey: "", model: defaultProviderModels.gemini },
-    openai: { apiKey: "", model: defaultProviderModels.openai },
-    qwen: { apiKey: "", model: defaultProviderModels.qwen },
-    moonshot: { apiKey: "", model: defaultProviderModels.moonshot }
-  };
-};
-
-const sanitizeSettings = (
-  raw: Partial<Record<AiProvider, Partial<AiProviderConfig>>> | null | undefined
-): AiProviderSettings => {
-  const defaults = buildDefaultSettings();
-  if (!raw) return defaults;
-  return {
-    deepseek: {
-      apiKey: raw.deepseek?.apiKey?.trim?.() ?? defaults.deepseek.apiKey,
-      model: raw.deepseek?.model?.trim?.() || defaults.deepseek.model
-    },
-    gemini: {
-      apiKey: raw.gemini?.apiKey?.trim?.() ?? defaults.gemini.apiKey,
-      model: raw.gemini?.model?.trim?.() || defaults.gemini.model
-    },
-    openai: {
-      apiKey: raw.openai?.apiKey?.trim?.() ?? defaults.openai.apiKey,
-      model: raw.openai?.model?.trim?.() || defaults.openai.model
-    },
-    qwen: {
-      apiKey: raw.qwen?.apiKey?.trim?.() ?? defaults.qwen.apiKey,
-      model: raw.qwen?.model?.trim?.() || defaults.qwen.model
-    },
-    moonshot: {
-      apiKey: raw.moonshot?.apiKey?.trim?.() ?? defaults.moonshot.apiKey,
-      model: raw.moonshot?.model?.trim?.() || defaults.moonshot.model
-    }
-  };
-};
-
-export const getAiSettings = (): AiProviderSettings => {
-  if (runtimeAiSettings) return runtimeAiSettings;
-  if (typeof window === "undefined") return buildDefaultSettings();
-  try {
-    const raw = window.localStorage.getItem(AI_SETTINGS_STORAGE_KEY);
-    if (!raw) return buildDefaultSettings();
-    return sanitizeSettings(JSON.parse(raw));
-  } catch (error) {
-    console.error("Failed to load AI settings:", error);
-    return buildDefaultSettings();
-  }
-};
-
-export const setRuntimeAiSettings = (settings: AiProviderSettings): AiProviderSettings => {
-  const sanitized = sanitizeSettings(settings);
-  runtimeAiSettings = sanitized;
-  return sanitized;
-};
-
-export const clearRuntimeAiSettings = () => {
-  runtimeAiSettings = null;
-};
-
-export const saveAiSettings = (settings: AiProviderSettings): AiProviderSettings => {
-  const sanitized = setRuntimeAiSettings(settings);
-  if (typeof window !== "undefined") {
-    window.localStorage.setItem(AI_SETTINGS_STORAGE_KEY, JSON.stringify(sanitized));
-  }
-  return sanitized;
-};
-
-export const clearStoredAiSettings = () => {
-  if (typeof window === "undefined") return;
-  window.localStorage.removeItem(AI_SETTINGS_STORAGE_KEY);
-};
-
-const withTimeout = async <T>(promise: Promise<T>, timeoutMs = 6000): Promise<T> => {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race<T>([
-      promise,
-      new Promise<T>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("timeout")), timeoutMs);
-      })
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-};
-
-export const getAvailableProviders = (): AiProvider[] => {
-  const settings = getAiSettings();
-  const localProviders = (Object.keys(settings) as AiProvider[]).filter((key) => hasKey(settings[key].apiKey));
-  if (localProviders.length > 0) return localProviders;
-  return isCloudAiProxyEnabled() ? [...AI_PROVIDERS] : [];
-};
+/** Fills the gaps in settings that came from the server. `apiKey` only ever holds a key the teacher is typing. */
+export const normalizeAiSettings = (
+  raw?: Partial<Record<AiProvider, Partial<AiProviderConfig>>> | null
+): AiProviderSettings =>
+  Object.fromEntries(
+    AI_PROVIDERS.map((provider) => [
+      provider,
+      {
+        apiKey: raw?.[provider]?.apiKey?.trim() ?? "",
+        model: raw?.[provider]?.model?.trim() || defaultProviderModels[provider],
+        hasKey: raw?.[provider]?.hasKey ?? false,
+        keyHint: raw?.[provider]?.keyHint ?? ""
+      }
+    ])
+  ) as AiProviderSettings;
 
 const normalizeDifficulty = (input: string | undefined): Difficulty => {
   if (!input) return "简单";
@@ -212,51 +50,19 @@ const normalizeDifficulty = (input: string | undefined): Difficulty => {
 
 type GeneratedQuestion = Pick<Question, "title" | "description" | "difficulty" | "template">;
 
-// ─── Raw AI response types ───
+// ─── Reading AI answers ───
+// Models sometimes return lists, numbers or nothing where text was asked for, so every field is checked.
 
-type RawDetectedTag = {
-  code?: string;
-  evidence?: string;
+type RawObject = Record<string, unknown>;
+
+const isRawObject = (value: unknown): value is RawObject =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const readText = (value: unknown): string => {
+  if (typeof value === "string") return value.trim();
+  if (Array.isArray(value)) return value.map(readText).filter(Boolean).join("；");
+  return typeof value === "number" ? String(value) : "";
 };
-
-type RawGradingResponse = {
-  path_hit?: boolean;
-  detected_tags?: RawDetectedTag[];
-  corrected_answer?: string;
-  feedback?: {
-    highlights?: string;
-    main_issues?: string;
-    suggestions?: string;
-  };
-};
-
-type RawSkillGradingResponse = {
-  skill_completions?: {
-    skillId?: string;
-    completion?: number;
-    evidence?: string;
-  }[];
-  corrected_answer?: string;
-  feedback?: {
-    highlights?: string;
-    main_issues?: string;
-    suggestions?: string;
-  };
-};
-
-type RawRubricInferenceResponse = {
-  rubric?: {
-    skillId?: string;
-    description?: string;
-    score?: number;
-  }[];
-};
-
-type RawReferenceAnswerResponse = {
-  reference_answer?: string;
-};
-
-// ─── JSON helpers ───
 
 const normalizeJsonText = (text: string): string => {
   const trimmed = text.trim();
@@ -280,58 +86,18 @@ const parseJsonObject = <T>(text: string): T => {
   }
 };
 
-const requestCloudJsonObject = async <T>(
+const requestJson = async (
   provider: AiProvider,
   schemaKind: "question_generation" | "reference_answer" | "grading" | "rubric_inference",
   systemPrompt: string,
   userPrompt: string,
-  temperature = 0.2
-): Promise<T | null> => {
-  const text = await requestCloudJsonText(provider, schemaKind as any, systemPrompt, userPrompt, temperature);
-  if (!text) return null;
-  try {
-    return parseJsonObject<T>(text);
-  } catch (error) {
-    console.error(`Failed to parse cloud AI response for ${provider}:`, error);
-    return null;
-  }
-};
-
-const requestOpenAIJson = async (
-  provider: string,
-  apiKey: string,
-  url: string,
-  model: string,
-  systemPrompt: string,
-  userPrompt: string,
-  temperature = 0.2
-): Promise<any> => {
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "Authorization": `Bearer ${apiKey}`
-    },
-    body: JSON.stringify({
-      model,
-      messages: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: userPrompt }
-      ],
-      response_format: { type: "json_object" },
-      temperature
-    })
-  });
-
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`${provider} API Error: ${response.status} - ${errText.slice(0, 180)}`);
-  }
-
-  const data = await response.json();
-  const content = data.choices?.[0]?.message?.content;
-  if (!content) throw new Error(`Empty response from ${provider}`);
-  return parseJsonObject(content);
+  temperature: number
+): Promise<RawObject> => {
+  const parsed = parseJsonObject<unknown>(
+    await requestCloudJsonText(provider, schemaKind, systemPrompt, userPrompt, temperature)
+  );
+  if (!isRawObject(parsed)) throw new Error("AI 返回的内容不是 JSON 对象");
+  return parsed;
 };
 
 // ─── Question generation ───
@@ -352,8 +118,6 @@ export const generateQuestion = async (
   current: Partial<Question>,
   provider: AiProvider = "deepseek"
 ): Promise<GeneratedQuestion | null> => {
-  const settings = getAiSettings();
-
   const userPrompt = `用户希望生成或修改一道 Python 考试题。
 
 用户指令：
@@ -372,100 +136,15 @@ ${instruction}
 4. 难度只能是：简单 / 中等 / 困难。`;
 
   try {
-    let raw: any;
-    raw = await requestCloudJsonObject<GeneratedQuestion>(
-      provider,
-      "question_generation",
-      questionGenerationPrompt(),
-      userPrompt,
-      0.6
-    );
-    if (raw) {
-      return {
-        title: (raw.title || current.title || "???").trim(),
-        description: (raw.description || current.description || "").trim(),
-        difficulty: normalizeDifficulty(raw.difficulty),
-        template: (raw.template || current.template || "def solution():\n    pass").trim()
-      };
-    }
-    if (isCloudAiProxyEnabled()) {
-      return null;
-    }
-
-    if (provider === "gemini") {
-      const ai = new GoogleGenAI({ apiKey: settings.gemini.apiKey });
-      const response = await ai.models.generateContent({
-        model: settings.gemini.model,
-        contents: `${questionGenerationPrompt()}\n\n${userPrompt}`,
-        config: {
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              title: { type: Type.STRING },
-              description: { type: Type.STRING },
-              difficulty: { type: Type.STRING },
-              template: { type: Type.STRING }
-            }
-          }
-        }
-      });
-      if (!response.text) throw new Error("Empty response from Gemini");
-      raw = parseJsonObject(response.text);
-    } else if (provider === "deepseek") {
-      raw = await requestOpenAIJson(
-        "Deepseek",
-        settings.deepseek.apiKey,
-        "https://api.deepseek.com/chat/completions",
-        settings.deepseek.model,
-        questionGenerationPrompt(),
-        userPrompt,
-        0.6
-      );
-    } else if (provider === "openai") {
-      raw = await requestOpenAIJson(
-        "OpenAI",
-        settings.openai.apiKey,
-        "https://api.openai.com/v1/chat/completions",
-        settings.openai.model,
-        questionGenerationPrompt(),
-        userPrompt,
-        0.6
-      );
-    } else if (provider === "qwen") {
-      raw = await requestOpenAIJson(
-        "Qwen",
-        settings.qwen.apiKey,
-        "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
-        settings.qwen.model,
-        questionGenerationPrompt(),
-        userPrompt,
-        0.6
-      );
-    } else {
-      raw = await requestOpenAIJson(
-        "Moonshot",
-        settings.moonshot.apiKey,
-        "https://api.moonshot.cn/v1/chat/completions",
-        settings.moonshot.model,
-        questionGenerationPrompt(),
-        userPrompt,
-        0.6
-      );
-    }
-
+    const raw = await requestJson(provider, "question_generation", questionGenerationPrompt(), userPrompt, 0.6);
     return {
-      title: (raw.title || current.title || "新题目").trim(),
-      description: (raw.description || current.description || "").trim(),
-      difficulty: normalizeDifficulty(raw.difficulty),
-      template: (raw.template || current.template || "def solution():\n    pass").trim()
+      title: readText(raw.title) || current.title || "新题目",
+      description: readText(raw.description) || current.description || "",
+      difficulty: normalizeDifficulty(readText(raw.difficulty)),
+      template: readText(raw.template) || current.template || "def solution():\n    pass"
     };
   } catch (error) {
-    if (isNetworkError(error)) {
-      console.error("AI Generate Error: Network offline", error);
-    } else {
-      console.error("AI Generate Error:", error);
-    }
+    console.error("AI Generate Error:", error);
     return null;
   }
 };
@@ -506,211 +185,23 @@ export const generateReferenceAnswer = async (
   template: string | undefined,
   provider: AiProvider = "deepseek"
 ): Promise<string | null> => {
-  const settings = getAiSettings();
-  const key = settings[provider].apiKey;
-  const cloudRaw = await requestCloudJsonObject<RawReferenceAnswerResponse>(
-    provider,
-    "reference_answer",
-    referenceAnswerPrompt(),
-    referenceAnswerUserPrompt(title, description, template),
-    0.3
-  );
-  if (cloudRaw?.reference_answer?.trim()) {
-    return cloudRaw.reference_answer.trim();
-  }
-  if (isCloudAiProxyEnabled()) return null;
-  if (!hasKey(key)) return null;
-
   try {
-    let raw: RawReferenceAnswerResponse;
-    if (provider === "gemini") {
-      const ai = new GoogleGenAI({ apiKey: settings.gemini.apiKey });
-      const response = await ai.models.generateContent({
-        model: settings.gemini.model,
-        contents: `${referenceAnswerPrompt()}\n\n${referenceAnswerUserPrompt(title, description, template)}`,
-        config: {
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              reference_answer: { type: Type.STRING }
-            }
-          }
-        }
-      });
-      if (!response.text) throw new Error("Empty response from Gemini");
-      raw = parseJsonObject<RawReferenceAnswerResponse>(response.text);
-    } else if (provider === "deepseek") {
-      raw = await requestOpenAIJson(
-        "Deepseek",
-        settings.deepseek.apiKey,
-        "https://api.deepseek.com/chat/completions",
-        settings.deepseek.model,
-        referenceAnswerPrompt(),
-        referenceAnswerUserPrompt(title, description, template),
-        0.3
-      );
-    } else if (provider === "openai") {
-      raw = await requestOpenAIJson(
-        "OpenAI",
-        settings.openai.apiKey,
-        "https://api.openai.com/v1/chat/completions",
-        settings.openai.model,
-        referenceAnswerPrompt(),
-        referenceAnswerUserPrompt(title, description, template),
-        0.3
-      );
-    } else if (provider === "qwen") {
-      raw = await requestOpenAIJson(
-        "Qwen",
-        settings.qwen.apiKey,
-        "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
-        settings.qwen.model,
-        referenceAnswerPrompt(),
-        referenceAnswerUserPrompt(title, description, template),
-        0.3
-      );
-    } else {
-      raw = await requestOpenAIJson(
-        "Moonshot",
-        settings.moonshot.apiKey,
-        "https://api.moonshot.cn/v1/chat/completions",
-        settings.moonshot.model,
-        referenceAnswerPrompt(),
-        referenceAnswerUserPrompt(title, description, template),
-        0.3
-      );
-    }
-
-    return raw.reference_answer?.trim() || null;
+    const raw = await requestJson(
+      provider,
+      "reference_answer",
+      referenceAnswerPrompt(),
+      referenceAnswerUserPrompt(title, description, template),
+      0.3
+    );
+    return readText(raw.reference_answer) || null;
   } catch (error) {
-    if (isNetworkError(error)) {
-      console.error("Reference Answer Error: Network offline", error);
-    } else {
-      console.error("Reference Answer Error:", error);
-    }
+    console.error("Reference Answer Error:", error);
     return null;
   }
 };
 
-// ─── Provider connection testing ───
-
-const pingOpenAICompatible = async (
-  provider: string,
-  apiKey: string,
-  url: string,
-  model: string
-): Promise<ProviderStatus> => {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 6000);
-  try {
-    const response = await fetch(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${apiKey}`
-      },
-      signal: controller.signal,
-      body: JSON.stringify({
-        model,
-        messages: [{ role: "user", content: "ping" }],
-        max_tokens: 1,
-        temperature: 0
-      })
-    });
-    return response.ok ? "ok" : "fail";
-  } catch (error) {
-    console.error(`${provider} Ping Error:`, error);
-    return "fail";
-  } finally {
-    clearTimeout(timeout);
-  }
-};
-
-export const testProviderConnection = async (provider: AiProvider): Promise<boolean> => {
-  return testProviderConnectionWithSettings(provider, undefined, false);
-};
-
-export const testProviderConnectionWithSettings = async (
-  provider: AiProvider,
-  settingsOverride?: AiProviderSettings,
-  preferLocal = false
-): Promise<boolean> => {
-  const cloudPing = await pingCloudProvider(provider);
-  if (isCloudAiProxyEnabled() && !preferLocal) return cloudPing;
-
-  const settings = settingsOverride ? setRuntimeAiSettings(settingsOverride) : getAiSettings();
-  const key = settings[provider].apiKey;
-  if (!hasKey(key)) return false;
-  const apiKey = key as string;
-
-  if (provider === "gemini") {
-    try {
-      const ai = new GoogleGenAI({ apiKey });
-      await withTimeout(
-        ai.models.generateContent({
-          model: settings.gemini.model,
-          contents: "ping",
-          config: { responseMimeType: "text/plain" }
-        }),
-        6000
-      );
-      return true;
-    } catch (error) {
-      console.error("Gemini Ping Error:", error);
-      return false;
-    }
-  }
-
-  if (provider === "deepseek") {
-    return (
-      (await pingOpenAICompatible(
-        "Deepseek",
-        apiKey,
-        "https://api.deepseek.com/chat/completions",
-        settings.deepseek.model
-      )) === "ok"
-    );
-  }
-
-  if (provider === "openai") {
-    return (
-      (await pingOpenAICompatible(
-        "OpenAI",
-        apiKey,
-        "https://api.openai.com/v1/chat/completions",
-        settings.openai.model
-      )) === "ok"
-    );
-  }
-
-  if (provider === "qwen") {
-    return (
-      (await pingOpenAICompatible(
-        "Qwen",
-        apiKey,
-        "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
-        settings.qwen.model
-      )) === "ok"
-    );
-  }
-
-  if (provider === "moonshot") {
-    return (
-      (await pingOpenAICompatible(
-        "Moonshot",
-        apiKey,
-        "https://api.moonshot.cn/v1/chat/completions",
-        settings.moonshot.model
-      )) === "ok"
-    );
-  }
-
-  return false;
-};
-
 // ═══════════════════════════════════════════════════════════════
-// NEW: Skill-based grading system
+// Skill-based grading
 // ═══════════════════════════════════════════════════════════════
 
 // ─── Prompts ───
@@ -793,27 +284,55 @@ ${description}
 
 请推断这道题目考察的能力点并分配分值。`;
 
+const skillGradingUserPrompt = (title: string, description: string, code: string) => `题目名称：
+${title}
+
+题目描述：
+${description}
+
+学生代码：
+${code}
+
+请根据评分标准判断每个能力点的完成度，并识别轻量语法/运行时/风格错误。不要自行打总分。`;
+
 // ─── Score calculation ───
 
-const normalizeSkillCompletions = (
-  raw: RawSkillGradingResponse["skill_completions"] | undefined,
-  rubric: SkillRubric[]
-): SkillCompletion[] => {
-  if (!raw?.length) return [];
-  const rubricMap = new Map(rubric.map((r) => [r.skillId, r]));
+const skillKey = (value: unknown): string => readText(value).toLowerCase();
 
-  return raw
-    .filter((item) => item.skillId && rubricMap.has(item.skillId))
-    .map((item) => {
-      let completion = Number(item.completion);
-      if (isNaN(completion)) completion = 0;
-      completion = Math.max(0, Math.min(1, completion));
-      return {
-        skillId: item.skillId!,
-        completion,
-        evidence: item.evidence?.trim() || undefined
-      };
-    });
+/** The AI's answer is matched to the ability points by their ids. AI suggestions and old questions sometimes repeat one. */
+export const withUniqueSkillIds = (rubric: SkillRubric[]): SkillRubric[] => {
+  const taken = new Set<string>();
+  return rubric.map((skill, index) => {
+    let { skillId } = skill;
+    for (let n = index + 1; !skillKey(skillId) || taken.has(skillKey(skillId)); n++) skillId = `skill_${n}`;
+    taken.add(skillKey(skillId));
+    return { ...skill, skillId };
+  });
+};
+
+/**
+ * Reads 0.8, "80%" and 80 as 80 percent. Anything else is no usable answer: 1.1 or 5 could mean
+ * different things, and a guess would end up in a student's score.
+ */
+const readCompletion = (value: unknown): number | null => {
+  const [, digits, percent] = /^(\d+(?:\.\d+)?)\s*(%?)$/.exec(String(value).trim()) ?? [];
+  if (!digits) return null;
+  const completion = percent || Number(digits) > 10 ? Number(digits) / 100 : Number(digits);
+  return completion <= 1 ? completion : null;
+};
+
+/**
+ * One completion per rubric item, in rubric order. Throws when the answer leaves an item out or
+ * uses unknown ids: counting that as zero points would punish the student for the AI's mistake.
+ */
+const readSkillCompletions = (raw: unknown, rubric: SkillRubric[]): SkillCompletion[] => {
+  const items = Array.isArray(raw) ? raw.filter(isRawObject) : [];
+  return rubric.map((skill) => {
+    const item = items.find((entry) => skillKey(entry.skillId) === skillKey(skill.skillId));
+    const completion = item ? readCompletion(item.completion) : null;
+    if (!item || completion === null) throw new Error(`AI 没有给出能力点“${skill.description}”的完成度`);
+    return { skillId: skill.skillId, completion, evidence: readText(item.evidence) || undefined };
+  });
 };
 
 const createSkillResultFromSummary = (
@@ -827,20 +346,10 @@ const createSkillResultFromSummary = (
 ): GradingResult => {
   const blank = options?.blank ?? false;
 
-  // Calculate skill score
-  const totalRubricScore = rubricUsed.reduce((sum, r) => sum + r.score, 0);
-  let skillScore = 0;
-  if (totalRubricScore > 0) {
-    const rubricMap = new Map(rubricUsed.map((r) => [r.skillId, r]));
-    let earnedSum = 0;
-    for (const comp of skillCompletions) {
-      const rubricItem = rubricMap.get(comp.skillId);
-      if (rubricItem) {
-        earnedSum += rubricItem.score * comp.completion;
-      }
-    }
-    skillScore = Math.round((earnedSum / totalRubricScore) * 100);
-  }
+  // The completions are in rubric order, one per item, so the score can never pass 100.
+  const totalRubricScore = rubricUsed.reduce((sum, skill) => sum + skill.score, 0);
+  const earned = rubricUsed.reduce((sum, skill, index) => sum + skill.score * skillCompletions[index].completion, 0);
+  const skillScore = totalRubricScore > 0 ? Math.round((earned / totalRubricScore) * 100) : 0;
 
   const finalScore = skillScore;
 
@@ -950,7 +459,7 @@ const sanitizeGradingResponse = (
   return result;
 };
 
-// ─── Blank / Error results ───
+// ─── Blank / failed results ───
 
 export const createBlankGradingResult = (correctedAnswer?: string): GradingResult =>
   createSkillResultFromSummary(
@@ -964,214 +473,29 @@ export const createBlankGradingResult = (correctedAnswer?: string): GradingResul
     { blank: true, correctedAnswer }
   );
 
-const createErrorGradingResult = (message: string, detail: string): GradingResult =>
-  createSkillResultFromSummary(
+/** Stands in for a question that could not be graded. It keeps the sheet "pending". */
+export const createFailedGradingResult = (reason: string): GradingResult => ({
+  ...createSkillResultFromSummary(
     [],
     [],
     {
-      highlights: "本次未能完成有效阅卷。",
-      mainIssues: message,
-      nextSteps: detail
+      highlights: "这道题还没有评分。",
+      mainIssues: reason,
+      nextSteps: "答案已经保存，等待重新评分。"
     }
-  );
+  ),
+  failed: true
+});
 
-// ─── AI API callers for skill grading ───
+// Versions before 1.6 stored a failed AI call as 0 points with this text.
+const OLD_FAILURE_TEXT = "本次未能完成有效阅卷。";
 
-const classifySkillWithGemini = async (
-  apiKey: string,
-  model: string,
-  title: string,
-  description: string,
-  code: string,
-  rubric: SkillRubric[]
-): Promise<RawSkillGradingResponse> => {
-  const ai = new GoogleGenAI({ apiKey });
-  const response = await ai.models.generateContent({
-    model,
-    contents: `${skillGradingPrompt(rubric)}\n\n${skillGradingUserPrompt(title, description, code)}`,
-    config: {
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          corrected_answer: { type: Type.STRING },
-          skill_completions: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                skillId: { type: Type.STRING },
-                completion: { type: Type.NUMBER },
-                evidence: { type: Type.STRING }
-              }
-            }
-          },
-          feedback: {
-            type: Type.OBJECT,
-            properties: {
-              highlights: { type: Type.STRING },
-              main_issues: { type: Type.STRING },
-              suggestions: { type: Type.STRING }
-            }
-          }
-        }
-      }
-    }
-  });
+export const isUngraded = (result: GradingResult | undefined): boolean =>
+  !result || !!result.failed || result.summary?.highlights === OLD_FAILURE_TEXT;
 
-  if (!response.text) throw new Error("Empty response from Gemini");
-  return parseJsonObject<RawSkillGradingResponse>(response.text);
-};
+// ─── Rubric inference ───
 
-const classifySkillWithOpenAICompatible = async (
-  provider: string,
-  apiKey: string,
-  url: string,
-  model: string,
-  title: string,
-  description: string,
-  code: string,
-  rubric: SkillRubric[]
-): Promise<RawSkillGradingResponse> =>
-  requestOpenAIJson(
-    provider,
-    apiKey,
-    url,
-    model,
-    skillGradingPrompt(rubric),
-    skillGradingUserPrompt(title, description, code),
-    0.1
-  );
-
-const skillGradingUserPrompt = (title: string, description: string, code: string) => `题目名称：
-${title}
-
-题目描述：
-${description}
-
-学生代码：
-${code}
-
-请根据评分标准判断每个能力点的完成度，并识别轻量语法/运行时/风格错误。不要自行打总分。`;
-
-// ─── Rubric inference API caller ───
-
-const callRubricInference = async (
-  provider: AiProvider,
-  title: string,
-  description: string
-): Promise<SkillRubric[] | null> => {
-  const settings = getAiSettings();
-  const key = settings[provider].apiKey;
-
-  // Try cloud proxy first
-  const cloudRaw = await requestCloudJsonObject<RawRubricInferenceResponse>(
-    provider,
-    "rubric_inference",
-    rubricInferencePrompt(),
-    rubricInferenceUserPrompt(title, description),
-    0.3
-  );
-  if (cloudRaw?.rubric?.length) {
-    return cloudRaw.rubric
-      .filter((r) => r.skillId && r.description && typeof r.score === "number" && r.score > 0)
-      .map((r) => ({
-        skillId: r.skillId!,
-        description: r.description!,
-        score: r.score!
-      }));
-  }
-  if (isCloudAiProxyEnabled()) return null;
-  if (!hasKey(key)) return null;
-
-  try {
-    let raw: RawRubricInferenceResponse;
-    if (provider === "gemini") {
-      const ai = new GoogleGenAI({ apiKey: settings.gemini.apiKey });
-      const response = await ai.models.generateContent({
-        model: settings.gemini.model,
-        contents: `${rubricInferencePrompt()}\n\n${rubricInferenceUserPrompt(title, description)}`,
-        config: {
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              rubric: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    skillId: { type: Type.STRING },
-                    description: { type: Type.STRING },
-                    score: { type: Type.NUMBER }
-                  }
-                }
-              }
-            }
-          }
-        }
-      });
-      if (!response.text) throw new Error("Empty response from Gemini");
-      raw = parseJsonObject<RawRubricInferenceResponse>(response.text);
-    } else if (provider === "deepseek") {
-      raw = await requestOpenAIJson(
-        "Deepseek",
-        settings.deepseek.apiKey,
-        "https://api.deepseek.com/chat/completions",
-        settings.deepseek.model,
-        rubricInferencePrompt(),
-        rubricInferenceUserPrompt(title, description),
-        0.3
-      );
-    } else if (provider === "openai") {
-      raw = await requestOpenAIJson(
-        "OpenAI",
-        settings.openai.apiKey,
-        "https://api.openai.com/v1/chat/completions",
-        settings.openai.model,
-        rubricInferencePrompt(),
-        rubricInferenceUserPrompt(title, description),
-        0.3
-      );
-    } else if (provider === "qwen") {
-      raw = await requestOpenAIJson(
-        "Qwen",
-        settings.qwen.apiKey,
-        "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
-        settings.qwen.model,
-        rubricInferencePrompt(),
-        rubricInferenceUserPrompt(title, description),
-        0.3
-      );
-    } else {
-      raw = await requestOpenAIJson(
-        "Moonshot",
-        settings.moonshot.apiKey,
-        "https://api.moonshot.cn/v1/chat/completions",
-        settings.moonshot.model,
-        rubricInferencePrompt(),
-        rubricInferenceUserPrompt(title, description),
-        0.3
-      );
-    }
-
-    if (raw?.rubric?.length) {
-      return raw.rubric
-        .filter((r) => r.skillId && r.description && typeof r.score === "number" && r.score > 0)
-        .map((r) => ({
-          skillId: r.skillId!,
-          description: r.description!,
-          score: r.score!
-        }));
-    }
-    return null;
-  } catch (error) {
-    console.error("Rubric Inference Error:", error);
-    return null;
-  }
-};
-
-// ─── Public API ───
+const rubricCache = new Map<string, SkillRubric[]>();
 
 /**
  * AI 自动推断题目考察的能力点（Rubric）。
@@ -1182,134 +506,34 @@ export const inferRubricForQuestion = async (
   description: string,
   provider: AiProvider = "deepseek"
 ): Promise<SkillRubric[] | null> => {
-  const cacheKey = rubricCacheKey(title, description);
+  const cacheKey = `${title}::${description}`;
   const cached = rubricCache.get(cacheKey);
   if (cached) return cached;
 
-  const rubric = await callRubricInference(provider, title, description);
-  if (rubric && rubric.length > 0) {
-    rubricCache.set(cacheKey, rubric);
-  }
-  return rubric;
-};
-
-/**
- * 基于 Rubric 的能力完成度评分（核心评分函数）。
- */
-export const gradeQuestionWithRubric = async (
-  title: string,
-  description: string,
-  code: string,
-  rubric: SkillRubric[],
-  provider: AiProvider = "deepseek"
-): Promise<GradingResult> => {
-  if (!isMeaningfulCode(code)) {
-    return createBlankGradingResult();
-  }
-
-  const settings = getAiSettings();
-  const key = settings[provider].apiKey;
-
-  const cloudRaw = await requestCloudJsonObject<RawSkillGradingResponse>(
-    provider,
-    "grading",
-    skillGradingPrompt(rubric),
-    skillGradingUserPrompt(title, description, code),
-    0.1
-  );
-  if (cloudRaw) {
-    const skillCompletions = normalizeSkillCompletions(cloudRaw.skill_completions, rubric);
-    const rawMainIssues = cloudRaw.feedback?.main_issues?.trim() || "当前代码还有一些可以继续改进的地方。";
-    const sanitized = sanitizeGradingResponse(
-      code, cloudRaw.corrected_answer, skillCompletions, rawMainIssues
-    );
-    return createSkillResultFromSummary(
-      rubric,
-      skillCompletions,
-      {
-        highlights: cloudRaw.feedback?.highlights?.trim() || "你已经做出了有效尝试，值得肯定。",
-        mainIssues: sanitized.mainIssues,
-        nextSteps: cloudRaw.feedback?.suggestions?.trim() || "建议先修正明显错误，再重新运行检查结果。"
-      },
-      { correctedAnswer: sanitized.correctedAnswer }
-    );
-  }
-  if (isCloudAiProxyEnabled()) {
-    if (!navigator.onLine) {
-      return createErrorGradingResult(
-        "网络连接已断开，无法提交评分。",
-        "请检查网络连接后重新提交。"
-      );
-    }
-    return createErrorGradingResult(
-      "云端 AI 服务不可用。",
-      "请联系老师检查云端模型配置或稍后重试。"
-    );
-  }
-  if (!hasKey(key)) {
-    return createErrorGradingResult("API Key 缺失。", "请先在 API 设置中配置对应模型的 Key。");
-  }
-
   try {
-    let raw: RawSkillGradingResponse;
-    if (provider === "gemini") {
-      raw = await classifySkillWithGemini(settings.gemini.apiKey, settings.gemini.model, title, description, code, rubric);
-    } else if (provider === "deepseek") {
-      raw = await classifySkillWithOpenAICompatible(
-        "Deepseek", settings.deepseek.apiKey,
-        "https://api.deepseek.com/chat/completions", settings.deepseek.model,
-        title, description, code, rubric
-      );
-    } else if (provider === "openai") {
-      raw = await classifySkillWithOpenAICompatible(
-        "OpenAI", settings.openai.apiKey,
-        "https://api.openai.com/v1/chat/completions", settings.openai.model,
-        title, description, code, rubric
-      );
-    } else if (provider === "qwen") {
-      raw = await classifySkillWithOpenAICompatible(
-        "Qwen", settings.qwen.apiKey,
-        "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions", settings.qwen.model,
-        title, description, code, rubric
-      );
-    } else {
-      raw = await classifySkillWithOpenAICompatible(
-        "Moonshot", settings.moonshot.apiKey,
-        "https://api.moonshot.cn/v1/chat/completions", settings.moonshot.model,
-        title, description, code, rubric
-      );
-    }
-
-    const skillCompletions = normalizeSkillCompletions(raw.skill_completions, rubric);
-    const rawMainIssues = raw.feedback?.main_issues?.trim() || "当前代码还有一些可以继续改进的地方。";
-    const sanitized = sanitizeGradingResponse(
-      code, raw.corrected_answer, skillCompletions, rawMainIssues
+    const raw = await requestJson(
+      provider,
+      "rubric_inference",
+      rubricInferencePrompt(),
+      rubricInferenceUserPrompt(title, description),
+      0.3
     );
-    return createSkillResultFromSummary(
-      rubric,
-      skillCompletions,
-      {
-        highlights: raw.feedback?.highlights?.trim() || "你已经做出了有效尝试，值得肯定。",
-        mainIssues: sanitized.mainIssues,
-        nextSteps: raw.feedback?.suggestions?.trim() || "建议先修正明显错误，再重新运行检查结果。"
-      },
-      { correctedAnswer: sanitized.correctedAnswer }
-    );
-  } catch (error: any) {
-    if (isNetworkError(error)) {
-      console.error("Grading Error: Network offline");
-      return createErrorGradingResult(
-        "网络连接失败，无法提交评分。",
-        "请检查网络连接后重新提交。"
-      );
-    }
-    console.error("Grading Error:", error);
-    return createErrorGradingResult(
-      `评分服务连接失败：${error.message || "未知错误"}`,
-      "请检查网络连接或稍后重新提交。"
-    );
+    const rubric = (Array.isArray(raw.rubric) ? raw.rubric : []).filter(isRawObject).flatMap((item) => {
+      const skillId = readText(item.skillId);
+      const text = readText(item.description);
+      const score = Number(item.score);
+      return skillId && text && score > 0 ? [{ skillId, description: text, score }] : [];
+    });
+    if (!rubric.length) return null;
+    rubricCache.set(cacheKey, rubric);
+    return rubric;
+  } catch (error) {
+    console.error("Rubric Inference Error:", error);
+    return null;
   }
 };
+
+// ─── Grading ───
 
 const isMeaningfulCode = (code: string): boolean => {
   const compact = code.replace(/\s+/g, "").toLowerCase();
@@ -1318,48 +542,56 @@ const isMeaningfulCode = (code: string): boolean => {
   return !placeholders.includes(compact);
 };
 
+const FALLBACK_RUBRIC: SkillRubric[] = [
+  { skillId: "input_processing", description: "输入处理", score: 20 },
+  { skillId: "core_logic", description: "核心逻辑实现", score: 50 },
+  { skillId: "output_result", description: "输出结果", score: 30 }
+];
+
 /**
- * 统一的评分入口（兼容旧接口）。
- * 内部自动处理：有 rubric 直接用，无 rubric 先 AI 推断再评分。
+ * 按能力点评分。有 rubric 直接用，没有就先让 AI 推断。
+ * Throws when there is no usable AI answer; the caller decides whether to try again.
  */
 export const gradeQuestion = async (
   title: string,
   description: string,
   code: string,
   provider: AiProvider = "deepseek",
-  rubric?: SkillRubric[]
+  teacherRubric?: SkillRubric[]
 ): Promise<GradingResult> => {
-  if (!isMeaningfulCode(code)) {
-    return createBlankGradingResult();
-  }
+  if (!isMeaningfulCode(code)) return createBlankGradingResult();
 
-  // Use teacher-defined rubric directly when available
-  if (rubric && rubric.length > 0) {
-    return gradeQuestionWithRubric(title, description, code, rubric, provider);
-  }
+  const rubric = withUniqueSkillIds(
+    teacherRubric?.length
+      ? teacherRubric
+      : (await inferRubricForQuestion(title, description, provider)) ?? FALLBACK_RUBRIC
+  );
 
-  // Try to get rubric: first from cache, then infer if needed
-  const cacheKey = rubricCacheKey(title, description);
-  let inferredRubric = rubricCache.get(cacheKey);
-
-  if (!inferredRubric) {
-    const inferred = await callRubricInference(provider, title, description);
-    if (inferred && inferred.length > 0) {
-      rubricCache.set(cacheKey, inferred);
-      inferredRubric = inferred as SkillRubric[] | undefined;
-    }
-  }
-
-  // If still no rubric (AI inference failed), use a minimal fallback rubric
-  if (!inferredRubric || inferredRubric.length === 0) {
-    inferredRubric = [
-      { skillId: "input_processing", description: "输入处理", score: 20 },
-      { skillId: "core_logic", description: "核心逻辑实现", score: 50 },
-      { skillId: "output_result", description: "输出结果", score: 30 }
-    ]; // scores sum to 100%
-  }
-
-  return gradeQuestionWithRubric(title, description, code, inferredRubric, provider);
+  const raw = await requestJson(
+    provider,
+    "grading",
+    skillGradingPrompt(rubric),
+    skillGradingUserPrompt(title, description, code),
+    0.1
+  );
+  const skillCompletions = readSkillCompletions(raw.skill_completions, rubric);
+  const feedback = isRawObject(raw.feedback) ? raw.feedback : {};
+  const { correctedAnswer, mainIssues } = sanitizeGradingResponse(
+    code,
+    readText(raw.corrected_answer),
+    skillCompletions,
+    readText(feedback.main_issues) || "当前代码还有一些可以继续改进的地方。"
+  );
+  return createSkillResultFromSummary(
+    rubric,
+    skillCompletions,
+    {
+      highlights: readText(feedback.highlights) || "你已经做出了有效尝试，值得肯定。",
+      mainIssues,
+      nextSteps: readText(feedback.suggestions) || "建议先修正明显错误，再重新运行检查结果。"
+    },
+    { correctedAnswer }
+  );
 };
 
 // ═══════════════════════════════════════════════════════════════
@@ -1387,11 +619,10 @@ export const buildExamReviewSummary = (
   if (!attempted.length) {
     return {
       overview: "本次交卷中各题均未作答，当前还无法从代码表现中分析你的强项与薄弱点。",
-      strengths: ["系统已为大部分题目生成参考答案，方便你按题逐题回看。"],
+      strengths: ["你已经看过了全部题目，可以先从最有把握的一道开始练习。"],
       weaknesses: ["本次各题都没有形成有效代码，因此暂时无法判断具体失分类型。"],
       nextSteps: [
         "先从前几道基础题开始补写可运行代码，再逐步检查输入、处理和输出。",
-        "对照每题参考答案，优先理解函数结构、变量含义和解题步骤。",
         "下次至少先完成每题的基础骨架，避免整题空白。"
       ]
     };

@@ -39,7 +39,7 @@ export const requireAdminPassword = async (request: Request) => {
   const supabase = createServiceClient();
   const { data, error } = await supabase
     .from("question_bank")
-    .select("data")
+    .select("password_hash:data->>adminPasswordHash")
     .order("updated_at", { ascending: false })
     .limit(1)
     .maybeSingle();
@@ -48,8 +48,7 @@ export const requireAdminPassword = async (request: Request) => {
     return { ok: false as const, response: json({ error: error.message }, 500) };
   }
 
-  const adminPasswordHash = data?.data?.adminPasswordHash as string | undefined;
-  const expectedHash = adminPasswordHash?.trim();
+  const expectedHash = (data?.password_hash as string | null | undefined)?.trim();
   const verified = expectedHash
     ? (await sha256Hex(suppliedPassword)) === expectedHash
     : suppliedPassword === "admin";

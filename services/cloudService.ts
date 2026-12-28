@@ -1,6 +1,5 @@
 
-import { Question, ExamReport, ExamConfig, ExamFeedbackPayload } from "../types";
-import { DEFAULT_CONFIG, DEFAULT_QUESTIONS } from "../constants";
+import { ExamConfig, ExamFeedbackPayload } from "../types";
 import { supabase } from "./supabaseClient";
 import { normalizeExamConfig } from "./examConfigService";
 import { isNetworkError } from "../hooks/useNetworkStatus";
@@ -9,16 +8,6 @@ export interface CloudResult {
   success: boolean;
   error?: string;
   url?: string;
-}
-
-export interface ExamReportRow {
-  id: string;
-  created_at: string;
-  student_id: string;
-  student_name: string;
-  score: number;
-  report_url: string;
-  report_json: ExamReport;
 }
 
 const createTicketId = () => {
@@ -30,94 +19,21 @@ const createTicketId = () => {
 };
 
 export const cloudService = {
-  /**
-   * Fetch full exam config from Supabase DB
-   */
+  /** The newest exam configuration, or null when nothing has been saved yet. Throws when the cloud cannot be read. */
   fetchExamConfig: async (): Promise<ExamConfig | null> => {
-    if (!supabase) {
-      console.warn("Supabase not configured, using local defaults.");
-      return null;
-    }
-
-    try {
-      // Assuming a table 'question_bank' (keeping name for compat) with a 'data' column
-      const { data, error } = await supabase
-        .from('question_bank')
-        .select('data')
-        .order('updated_at', { ascending: false })
-        .limit(1)
-        .maybeSingle();
-
-      if (error) throw error;
-      
-      if (!data || !data.data) {
-        console.log("Cloud: No config found in DB.");
-        return null;
-      }
-
-      // Backward compatibility: If data is just an array of questions, wrap it
-      if (Array.isArray(data.data)) {
-          return normalizeExamConfig({
-              ...DEFAULT_CONFIG,
-              questionBank: data.data as Question[]
-          });
-      }
-
-      return normalizeExamConfig(data.data as ExamConfig);
-    } catch (e) {
-      if (isNetworkError(e)) {
-        console.warn("Cloud fetch: Network offline, using local config");
-      } else {
-        console.error("Cloud fetch error:", e);
-      }
-      return null;
-    }
-  },
-
-  /**
-   * Save full exam config to Supabase DB
-   */
-  saveExamConfig: async (config: ExamConfig): Promise<CloudResult> => {
-    if (!supabase) {
-      console.warn("Supabase not configured, saving to localStorage only.");
-      localStorage.setItem("cloud_exam_config_backup", JSON.stringify(config));
-      return { success: false, error: "Supabase not configured" };
-    }
-
-    try {
-      // 1. Insert a new record with the entire config
-      const { error } = await supabase
-        .from('question_bank')
-        .insert([{ data: normalizeExamConfig(config) }]);
-
-      if (error) throw error;
-      
-      console.log("Cloud: Exam configuration synced.");
-
-      // 2. Auto-Cleanup: Keep only the latest 10 versions
-      const { data: oldRecords } = await supabase
-        .from('question_bank')
-        .select('id')
-        .order('updated_at', { ascending: false })
-        .range(10, 50);
-      
-      if (oldRecords && oldRecords.length > 0) {
-        const idsToDelete = oldRecords.map(r => r.id);
-        await supabase
-          .from('question_bank')
-          .delete()
-          .in('id', idsToDelete);
-      }
-
-      return { success: true };
-    } catch (e: any) {
-      if (isNetworkError(e)) {
-        console.warn("Cloud save: Network offline");
-        return { success: false, error: "网络未连接，数据已保存到本地" };
-      }
-      console.error("Cloud save error:", e);
-      return { success: false, error: e.message || "Unknown error" };
-    }
+    if (!supabase) throw new Error("Supabase not configured");
+    const { data, error } = await supabase
+      .from('question_bank')
+      .select('id, data')
+      .order('updated_at', { ascending: false })
+      .limit(1)
+      .abortSignal(AbortSignal.timeout(15_000))
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!data?.data) return null;
+    // Very old versions stored only the list of questions.
+    const stored = Array.isArray(data.data) ? { questionBank: data.data } : data.data;
+    return { ...normalizeExamConfig(stored), version: data.id };
   },
 
   /**
@@ -173,73 +89,6 @@ export const cloudService = {
       }
       console.error("Image upload error:", e);
       return { success: false, error: e.message || "上传失败 (请检查服务器 RLS 策略)" };
-    }
-  },
-
-  /**
-   * Upload exam report
-   */
-  uploadExamReport: async (studentId: string, filename: string, txtContent: string, jsonReport: ExamReport): Promise<CloudResult> => {
-    // Always save locally as backup first
-    const key = `cloud_report_${studentId}_${Date.now()}`;
-    try {
-      localStorage.setItem(key, JSON.stringify(jsonReport));
-    } catch (e) {
-      console.warn("Local backup failed", e);
-    }
-
-    if (!supabase) {
-      console.warn("Supabase not configured, mocking upload.");
-      await new Promise(r => setTimeout(r, 1000));
-      return { success: false, error: "Supabase not configured" };
-    }
-
-    try {
-      // 1. Upload TXT File to Storage
-      const blob = new Blob([txtContent], { type: 'text/plain;charset=utf-8' });
-      // Sanitize report filename
-      const sanitizedFilename = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
-      const filePath = `${studentId}/${Date.now()}_${sanitizedFilename}`;
-      
-      const { data: uploadData, error: uploadError } = await supabase
-        .storage
-        .from('exam-reports')
-        .upload(filePath, blob, {
-          cacheControl: '3600',
-          upsert: false
-        });
-
-      if (uploadError) throw uploadError;
-
-      // Get Public URL
-      const { data: { publicUrl } } = supabase
-        .storage
-        .from('exam-reports')
-        .getPublicUrl(filePath);
-
-      // 2. Insert Record into DB
-      const { error: dbError } = await supabase
-        .from('exam_reports')
-        .insert([{
-          student_id: studentId,
-          student_name: jsonReport.studentName || "Unknown",
-          score: jsonReport.totalScore,
-          report_url: publicUrl,
-          report_json: jsonReport
-        }]);
-
-      if (dbError) throw dbError;
-
-      console.log("Cloud: Upload successful. URL:", publicUrl);
-      return { success: true, url: publicUrl };
-
-    } catch (e: any) {
-      if (isNetworkError(e)) {
-        console.warn("Cloud upload: Network offline");
-        return { success: false, error: "网络连接已断开，成绩已保存到本地" };
-      }
-      console.error("Cloud upload error:", e);
-      return { success: false, error: e.message || "Unknown error" };
     }
   },
 
@@ -366,93 +215,6 @@ export const cloudService = {
       }
       console.warn("Satisfaction rating submit error:", error);
       return { success: false, error: error?.message || "Unknown error" };
-    }
-  },
-
-  /**
-   * Fetch all exam reports from Supabase
-   */
-  fetchExamReports: async (): Promise<ExamReportRow[]> => {
-    if (!supabase) {
-      console.warn("Supabase not configured, cannot fetch reports.");
-      return [];
-    }
-
-    try {
-      const { data, error } = await supabase
-        .from('exam_reports')
-        .select('*')
-        .order('created_at', { ascending: false })
-        .limit(500);
-
-      if (error) throw error;
-      return (data || []) as ExamReportRow[];
-    } catch (e: any) {
-      if (isNetworkError(e)) {
-        console.warn("Fetch reports: Network offline");
-      } else {
-        console.error("Fetch reports error:", e);
-      }
-      return [];
-    }
-  },
-
-  /**
-   * Fetch the text content of a report from its public URL
-   */
-  fetchReportBlob: async (reportUrl: string): Promise<string | null> => {
-    try {
-      const response = await fetch(reportUrl);
-      if (!response.ok) {
-        console.warn(`Failed to fetch report from ${reportUrl}: ${response.status}`);
-        return null;
-      }
-      return await response.text();
-    } catch (e: any) {
-      console.error("Fetch report blob error:", e);
-      return null;
-    }
-  },
-
-  /**
-   * Delete an exam report by ID, including the storage file
-   */
-  deleteExamReport: async (id: string, reportUrl?: string): Promise<CloudResult> => {
-    if (!supabase) {
-      return { success: false, error: "Supabase not configured" };
-    }
-
-    try {
-      // 1. Delete from DB
-      const { error: dbError } = await supabase
-        .from('exam_reports')
-        .delete()
-        .eq('id', id);
-
-      if (dbError) throw dbError;
-
-      // 2. Delete from storage if we have a URL
-      if (reportUrl) {
-        try {
-          const url = new URL(reportUrl);
-          const pathMatch = url.pathname.match(/\/exam-reports\/(.+)$/);
-          if (pathMatch) {
-            const storagePath = decodeURIComponent(pathMatch[1]);
-            await supabase.storage.from('exam-reports').remove([storagePath]);
-          }
-        } catch {
-          // Storage cleanup failure is non-fatal
-          console.warn("Failed to parse or delete storage file for report", id);
-        }
-      }
-
-      return { success: true };
-    } catch (e: any) {
-      if (isNetworkError(e)) {
-        return { success: false, error: "网络未连接" };
-      }
-      console.error("Delete report error:", e);
-      return { success: false, error: e.message || "Unknown error" };
     }
   }
 };

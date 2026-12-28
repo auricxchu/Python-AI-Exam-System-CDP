@@ -1,10 +1,13 @@
 
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Python AI Exam System</title>
+    <!-- Scripts come only from the installed program. Student code runs in a worker that inherits this rule,
+         so it cannot load anything from the internet either. Pyodide and Monaco need eval and blob workers. -->
+    <meta http-equiv="Content-Security-Policy" content="script-src 'self' blob: 'unsafe-inline' 'unsafe-eval'; object-src 'none'" />
+    <title>Python智能考试系统</title>
     
     <!-- CRITICAL FIX: Electron Node Integration Conflict Resolution -->
     <script>
@@ -20,9 +23,6 @@
       }
     </script>
 
-    <!-- Fonts -->
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Fira+Code:wght@400;500;600&display=swap" rel="stylesheet">
-    
     <link rel="stylesheet" href="/index.css">
   </head>
   <body>

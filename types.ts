@@ -55,6 +55,8 @@ export interface ManualPaperQuestion {
 }
 
 export interface ExamConfig {
+  // Which saved version this is. Not part of the stored data, see saveExamConfig.
+  version?: number;
   examTitle: string;
   accessKey?: string;
   adminPasswordHash?: string;
@@ -64,12 +66,9 @@ export interface ExamConfig {
   ruleSettings: RuleSettings;
   assemblyMode: ExamAssemblyMode;
   manualPaperQuestions: ManualPaperQuestion[];
-}
-
-export interface UserProfile {
-  name: string;
-  studentId: string;
-  joinedAt: string;
+  // Both default to true when missing: that is how every version before 1.6 behaved.
+  showReferenceAnswers?: boolean;
+  allowRetake?: boolean;
 }
 
 // ─── Legacy deduction types (kept for backward compat with old reports) ───
@@ -123,6 +122,8 @@ export interface GradingResult {
   fullScore: number;
   earnedScore: number;
   blank: boolean;
+  // The AI gave no usable answer. The question still has to be graded, its score of 0 means nothing.
+  failed?: boolean;
   correctedAnswer?: string;
 
   // Skill-based scoring. The deduction fields are retained as optional data so
@@ -152,7 +153,12 @@ export interface ExamReviewSummary {
   nextSteps: string[];
 }
 
+// "pending": the sheet is stored, but at least one question still has to be graded.
+export type GradingStatus = "pending" | "graded";
+
 export interface ExamReport {
+  sessionId?: string;
+  gradingStatus?: GradingStatus;
   timestamp: string;
   totalScore: number;
   examTitle: string;
@@ -164,6 +170,43 @@ export interface ExamReport {
   reviewSummary?: ExamReviewSummary;
   questions: Question[];
   answers: Record<string, string>;
+  // Set by the server whenever a grading is stored.
+  gradedAt?: string;
+}
+
+export interface GradedSheet {
+  results: Record<string, GradingResult>;
+  reviewSummary: ExamReviewSummary | null;
+  totalScore: number;
+  gradingStatus: GradingStatus;
+}
+
+// ─── Teacher's report list ───
+
+export interface IpRecord {
+  created_at: string;
+  event: "start" | "reconnect" | "submit";
+  public_ip: string | null;
+  lan_ips: string[];
+  device_name: string;
+  app_version: string;
+  focus_loss_count: number;
+  offline_seconds: number;
+}
+
+export interface ReportListItem {
+  id: number;
+  created_at: string;
+  student_id: string;
+  student_name: string;
+  score: number;
+  exam_title: string | null;
+  exam_started_at: string | null;
+  exam_finished_at: string | null;
+  session_id: string | null;
+  grading_status: GradingStatus;
+  // Oldest first. Empty for exams taken before version 1.6.
+  ip_records: IpRecord[];
 }
 
 export interface ExamFeedbackPayload {

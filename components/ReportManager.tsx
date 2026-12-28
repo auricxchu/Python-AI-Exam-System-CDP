@@ -1,924 +1,540 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  FileText, Download, Eye, Loader2, AlertTriangle, CheckCircle,
-  Users, Calendar, ChevronRight, ChevronDown, CheckSquare, Square,
-  ArrowUp, ArrowDown, Trash2
+  ArrowDown, ArrowUp, Calendar, ChevronDown, ChevronRight, Download, Eye,
+  FileSpreadsheet, FileText, Loader2, RefreshCw, Search, Trash2, Users
 } from 'lucide-react';
-import CodeDiffViewer from './CodeDiffViewer';
-import CachedImage from './CachedImage';
-import JSZip from 'jszip';
-import { cloudService, ExamReportRow } from '../services/cloudService';
+import type { ReportListItem } from '../types';
+import type { AiProvider } from '../services/aiService';
+import { deleteReports, describeAdminError, getReports, listReports, saveReportGrading } from '../services/adminDataService';
+import {
+  buildReportSheets, groupReports, matchesSearch, sortReports, startedAt, submittedAt, summarizeNetwork,
+  type ExamGroup, type SortDirection, type SortField
+} from '../services/reportList';
+import { regradeReport } from '../services/gradingService';
+import { formatDateTime, safeFileName } from '../services/reportText';
+import { buildWorkbook, downloadBlob, zipTextFiles } from '../services/fileExport';
 import { Button, ToolbarButton } from './ui';
-import Modal from './Modal';
+import ReportPreview, { ReportDialog, reportFile, downloadText, type OnSaved } from './ReportPreview';
 
 interface ReportManagerProps {
   theme: 'light' | 'dark';
+  aiProvider: AiProvider;
 }
 
-interface ExamGroup {
-  examTitle: string;
-  reports: ExamReportRow[];
-  studentCount: number;
-  avgScore: number;
-  startTime: string;
-  endTime: string;
-}
+const columns: [SortField, string, string][] = [
+  ['name', '姓名', '8%'],
+  ['studentId', '学号', '10%'],
+  ['score', '得分', '10.5%'],
+  ['start', '开考', '9.5%'],
+  ['submit', '交卷', '9.5%'],
+  ['publicIp', '公网 IP', '12%'],
+  ['lanIp', '局域网 IP', '12%'],
+  ['device', '电脑名', 'auto'],
+  ['focusLoss', '切屏次数', '76px']
+];
 
-const ReportManager: React.FC<ReportManagerProps> = ({ theme }) => {
-  const [reports, setReports] = useState<ExamReportRow[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [expandedExam, setExpandedExam] = useState<string | null>(null);
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  const [previewReport, setPreviewReport] = useState<ExamReportRow | null>(null);
-  const [isDownloading, setIsDownloading] = useState(false);
-  const [sortField, setSortField] = useState<'name' | 'studentId' | 'score' | 'time'>('studentId');
-  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
-  const [deleteTarget, setDeleteTarget] = useState<{ ids: string[]; urls: string[]; label: string } | null>(null);
-  const [isDeleting, setIsDeleting] = useState(false);
-
-  const isLight = theme === 'light';
-
-  useEffect(() => {
-    loadReports();
-  }, []);
-
-  const loadReports = async () => {
-    setIsLoading(true);
-    setError(null);
-    try {
-      const data = await cloudService.fetchExamReports();
-      setReports(data);
-      if (data.length === 0) {
-        setError('暂无考试成绩记录');
-      }
-    } catch {
-      setError('加载成绩数据失败，请检查网络连接');
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  const groupedExams = useMemo<ExamGroup[]>(() => {
-    const map = new Map<string, ExamReportRow[]>();
-    for (const r of reports) {
-      const title = r.report_json?.examTitle || '未知考试';
-      if (!map.has(title)) map.set(title, []);
-      map.get(title)!.push(r);
-    }
-    return Array.from(map.entries()).map(([examTitle, examReports]) => {
-      const scores = examReports.map(r => r.score).filter(s => !isNaN(s));
-      const avgScore = scores.length > 0
-        ? Number((scores.reduce((a, b) => a + b, 0) / scores.length).toFixed(1))
-        : 0;
-      const times = examReports
-        .map(r => r.report_json?.startTime)
-        .filter(Boolean)
-        .sort();
-      return {
-        examTitle,
-        reports: examReports.sort(
-          (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
-        ),
-        studentCount: examReports.length,
-        avgScore,
-        startTime: times[0] || '',
-        endTime: times[times.length - 1] || ''
-      };
-    });
-  }, [reports]);
-
-  const toggleSelectAll = (group: ExamGroup) => {
-    const newSelected = new Set(selectedIds);
-    const allSelected = group.reports.every(r => newSelected.has(r.id));
-    for (const r of group.reports) {
-      if (allSelected) {
-        newSelected.delete(r.id);
-      } else {
-        newSelected.add(r.id);
-      }
-    }
-    setSelectedIds(newSelected);
-  };
-
-  const toggleSelect = (id: string) => {
-    const newSelected = new Set(selectedIds);
-    if (newSelected.has(id)) {
-      newSelected.delete(id);
-    } else {
-      newSelected.add(id);
-    }
-    setSelectedIds(newSelected);
-  };
-
-  const downloadSingle = async (report: ExamReportRow) => {
-    const filename = `${report.student_id}_${report.student_name}_成绩单.txt`;
-    if (report.report_url) {
-      const text = await cloudService.fetchReportBlob(report.report_url);
-      if (text) {
-        triggerDownload(filename, text);
-        return;
-      }
-    }
-    // Fallback: generate from report_json
-    const text = generateTxtFromJson(report);
-    triggerDownload(filename, text);
-  };
-
-  const downloadSelected = async (group: ExamGroup) => {
-    const selected = group.reports.filter(r => selectedIds.has(r.id));
-    if (selected.length === 0) return;
-
-    setIsDownloading(true);
-    try {
-      if (selected.length === 1) {
-        await downloadSingle(selected[0]);
-      } else {
-        const zip = new JSZip();
-        for (const report of selected) {
-          const filename = `${report.student_id}_${report.student_name}_成绩单.txt`;
-          let text: string | null = null;
-          if (report.report_url) {
-            text = await cloudService.fetchReportBlob(report.report_url);
-          }
-          if (!text) {
-            text = generateTxtFromJson(report);
-          }
-          zip.file(filename, text);
-        }
-        const blob = await zip.generateAsync({ type: 'blob' });
-        const safeTitle = group.examTitle.replace(/[/\\?%*:|"<>]/g, '_');
-        triggerBlobDownload(`${safeTitle}_成绩单汇总.zip`, blob);
-      }
-    } finally {
-      setIsDownloading(false);
-    }
-  };
-
-  const triggerDownload = (filename: string, content: string) => {
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    triggerBlobDownload(filename, blob);
-  };
-
-  const triggerBlobDownload = (filename: string, blob: Blob) => {
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-  };
-
-  const handleDeleteSingle = (report: ExamReportRow) => {
-    setDeleteTarget({
-      ids: [report.id],
-      urls: report.report_url ? [report.report_url] : [],
-      label: `${report.student_name}（${report.student_id}）的成绩单`
-    });
-  };
-
-  const handleDeleteSelected = (group: ExamGroup) => {
-    const selected = group.reports.filter(r => selectedIds.has(r.id));
-    if (selected.length === 0) return;
-    setDeleteTarget({
-      ids: selected.map(r => r.id),
-      urls: selected.map(r => r.report_url).filter(Boolean) as string[],
-      label: `选中的 ${selected.length} 份成绩单`
-    });
-  };
-
-  const confirmDelete = async () => {
-    if (!deleteTarget || isDeleting) return;
-    setIsDeleting(true);
-    try {
-      for (let i = 0; i < deleteTarget.ids.length; i++) {
-        await cloudService.deleteExamReport(deleteTarget.ids[i], deleteTarget.urls[i]);
-      }
-      setSelectedIds(new Set());
-      await loadReports();
-    } finally {
-      setIsDeleting(false);
-      setDeleteTarget(null);
-    }
-  };
-
-  const formatScore = (score: number) => {
-    if (isNaN(score)) return '0.0';
-    return score.toFixed(1);
-  };
-
-  const formatDate = (dateStr: string) => {
-    if (!dateStr) return '-';
-    try {
-      return new Date(dateStr).toLocaleString('zh-CN', {
-        month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'
-      });
-    } catch {
-      return dateStr;
-    }
-  };
-
-  const sortReports = (list: ExamReportRow[]) => {
-    return [...list].sort((a, b) => {
-      let cmp = 0;
-      switch (sortField) {
-        case 'name':
-          cmp = (a.student_name || '').localeCompare(b.student_name || '', 'zh');
-          break;
-        case 'studentId':
-          cmp = (a.student_id || '').localeCompare(b.student_id || '', 'zh');
-          break;
-        case 'score':
-          cmp = (a.score || 0) - (b.score || 0);
-          break;
-        case 'time':
-          cmp = new Date(a.created_at).getTime() - new Date(b.created_at).getTime();
-          break;
-      }
-      return sortDir === 'asc' ? cmp : -cmp;
-    });
-  };
-
-  const handleSort = (field: typeof sortField) => {
-    if (sortField === field) {
-      setSortDir(prev => prev === 'asc' ? 'desc' : 'asc');
-    } else {
-      setSortField(field);
-      setSortDir(field === 'score' ? 'desc' : 'asc');
-    }
-  };
-
-  const sortIcon = (field: typeof sortField) => {
-    if (sortField !== field) return null;
-    return sortDir === 'asc'
-      ? <ArrowUp className="w-3 h-3" />
-      : <ArrowDown className="w-3 h-3" />;
-  };
-
-  const formatFullDate = (dateStr: string) => {
-    if (!dateStr) return '-';
-    try {
-      return new Date(dateStr).toLocaleString('zh-CN');
-    } catch {
-      return dateStr;
-    }
-  };
-
-  const cardBg = isLight ? 'bg-white border-slate-200' : 'bg-slate-900/80 border-slate-700/50';
-  const textPrimary = isLight ? 'text-slate-900' : 'text-white';
-  const textMuted = isLight ? 'text-slate-500' : 'text-slate-400';
-  const tableHeaderBg = isLight ? 'bg-slate-50' : 'bg-slate-800/50';
-  const tableRowHover = isLight ? 'hover:bg-slate-50' : 'hover:bg-slate-800/30';
-  const tableBorder = isLight ? 'border-slate-200' : 'border-slate-700/50';
-  const preBg = isLight
-    ? 'bg-slate-50 text-slate-800 border-slate-200'
-    : 'bg-slate-950/75 text-slate-200 border-slate-800';
-
-  if (isLoading) {
-    return (
-      <div className="flex flex-col items-center justify-center py-20 gap-4">
-        <Loader2 className="w-8 h-8 text-blue-400 animate-spin" />
-        <p className={`text-sm ${textMuted}`}>正在加载成绩数据...</p>
-      </div>
-    );
-  }
-
-  if (error || reports.length === 0) {
-    return (
-      <div className="flex flex-col items-center justify-center py-20 gap-4">
-        <div className={`p-4 rounded-full ${isLight ? 'bg-slate-100' : 'bg-slate-800'}`}>
-          <FileText className={`w-10 h-10 ${textMuted}`} />
-        </div>
-        <p className={`text-sm ${textMuted}`}>{error || '暂无考试成绩记录'}</p>
-        <Button variant="secondary" onClick={loadReports} className="mt-2">
-          重新加载
-        </Button>
-      </div>
-    );
-  }
-
+function TimeCell({ value }: { value: string | null }) {
+  const date = value ? new Date(value) : null;
+  if (!date || Number.isNaN(date.getTime())) return <td>—</td>;
+  const pad = (n: number) => String(n).padStart(2, '0');
   return (
-    <div className="space-y-4">
-      {/* Preview Modal */}
-      <Modal
-        isOpen={!!previewReport}
-        onClose={() => setPreviewReport(null)}
-        title={previewReport ? `${previewReport.student_name} - 成绩单` : ''}
-        footer={<Button onClick={() => setPreviewReport(null)}>关闭</Button>}
-        panelClassName="max-w-[70vw]"
-      >
-        {previewReport && (
-          <div className="max-h-[65vh] overflow-y-auto custom-scrollbar">
-            <ReportPreview report={previewReport} theme={theme} />
-          </div>
+    <td title={formatDateTime(value)}>
+      {pad(date.getMonth() + 1)}-{pad(date.getDate())} {pad(date.getHours())}:{pad(date.getMinutes())}
+    </td>
+  );
+}
+
+function NetworkCell({ values, testId }: { values: string[]; testId: string }) {
+  return (
+    <td data-testid={testId}>
+      <div className="flex items-center gap-1">
+        <span className="truncate" title={values[0]}>{values[0] || '—'}</span>
+        {values.length > 1 && (
+          <span className="shrink-0 text-[11px]" title={values.join('、')}>+{values.length - 1}</span>
         )}
-      </Modal>
-
-      {/* Delete Confirmation Modal */}
-      <Modal
-        isOpen={!!deleteTarget}
-        onClose={() => !isDeleting && setDeleteTarget(null)}
-        title="确认删除"
-        footer={
-          <>
-            <Button variant="secondary" onClick={() => setDeleteTarget(null)} disabled={isDeleting}>取消</Button>
-            <Button variant="danger" onClick={confirmDelete} isLoading={isDeleting}>
-              确认删除
-            </Button>
-          </>
-        }
-      >
-        <div className="flex items-start gap-4">
-          <div className={`p-2 rounded-full shrink-0 ${isLight ? 'bg-red-50' : 'bg-red-500/10'}`}>
-            <Trash2 className="w-5 h-5 text-red-400" />
-          </div>
-          <div>
-            <p className={`text-sm font-medium ${isLight ? 'text-slate-800' : 'text-slate-200'}`}>
-              确定要删除{deleteTarget?.label}吗？
-            </p>
-            <p className={`text-xs mt-2 ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
-              此操作将同时删除云端存储的成绩单文件和数据库记录，不可恢复。
-            </p>
-          </div>
-        </div>
-      </Modal>
-
-      {/* Exam Groups */}
-      {groupedExams.map((group) => {
-        const isExpanded = expandedExam === group.examTitle;
-        const allSelected = group.reports.length > 0 && group.reports.every(r => selectedIds.has(r.id));
-        const someSelected = group.reports.some(r => selectedIds.has(r.id));
-        const selectedCount = group.reports.filter(r => selectedIds.has(r.id)).length;
-
-        return (
-          <div key={group.examTitle} className={`rounded-xl border ${cardBg} overflow-hidden`}>
-            {/* Exam Header - clickable */}
-            <button
-              type="button"
-              className="w-full flex items-center justify-between p-5 text-left"
-              onClick={() => setExpandedExam(isExpanded ? null : group.examTitle)}
-            >
-              <div className="flex items-center gap-4 min-w-0">
-                <div className={`p-2.5 rounded-lg shrink-0 ${isLight ? 'bg-blue-50 text-blue-600' : 'bg-blue-500/10 text-blue-400'}`}>
-                  <FileText className="w-5 h-5" />
-                </div>
-                <div className="min-w-0">
-                  <h3 className={`font-bold text-lg ${textPrimary} truncate`}>{group.examTitle}</h3>
-                  <div className={`flex flex-wrap gap-4 mt-1 text-xs ${textMuted}`}>
-                    <span className="flex items-center gap-1">
-                      <Users className="w-3.5 h-3.5" /> {group.studentCount} 名学生
-                    </span>
-                    <span className="flex items-center gap-1">
-                      平均分: <span className="font-bold text-blue-400">{formatScore(group.avgScore)}</span>
-                    </span>
-                    {group.startTime && (
-                      <span className="flex items-center gap-1">
-                        <Calendar className="w-3.5 h-3.5" />
-                        {formatDate(group.startTime)}
-                        {group.endTime && group.endTime !== group.startTime && ` ~ ${formatDate(group.endTime)}`}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </div>
-              <div className="shrink-0 ml-4">
-                {isExpanded ? <ChevronDown className={`w-5 h-5 ${textMuted}`} /> : <ChevronRight className={`w-5 h-5 ${textMuted}`} />}
-              </div>
-            </button>
-
-            {/* Expanded Student List */}
-            {isExpanded && (
-              <div className={`border-t ${tableBorder} p-5`}>
-                {/* Batch actions */}
-                <div className="flex items-center justify-between mb-4">
-                  <button
-                    type="button"
-                    onClick={() => toggleSelectAll(group)}
-                    className={`flex items-center gap-2 text-xs font-medium transition-colors ${
-                      isLight ? 'text-slate-600 hover:text-slate-800' : 'text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    {allSelected ? <CheckSquare className="w-4 h-4 text-blue-400" /> : someSelected ? <Square className="w-4 h-4 text-blue-400" /> : <Square className="w-4 h-4" />}
-                    {allSelected ? '取消全选' : '全选'}
-                  </button>
-                  <div className="flex items-center gap-2">
-                    <Button
-                      variant="secondary"
-                      disabled={selectedCount === 0 || isDownloading}
-                      isLoading={isDownloading}
-                      onClick={() => downloadSelected(group)}
-                      className={isLight ? 'bg-slate-200 hover:bg-slate-300 border-slate-300 text-slate-800 shadow-none text-xs h-8 rounded-lg' : 'text-xs h-8 rounded-lg shadow-none'}
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      {selectedCount > 0 ? `下载选中 (${selectedCount})` : '批量下载'}
-                    </Button>
-                    <Button
-                      variant="danger"
-                      disabled={selectedCount === 0 || isDeleting}
-                      isLoading={isDeleting}
-                      onClick={() => handleDeleteSelected(group)}
-                      className="text-xs h-8 rounded-lg shadow-none"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      {selectedCount > 0 ? `删除选中 (${selectedCount})` : '批量删除'}
-                    </Button>
-                  </div>
-                </div>
-
-                {/* Student Table */}
-                <div className={`rounded-lg border ${tableBorder} overflow-hidden`}>
-                  <div className={`grid grid-cols-[auto_1fr_1fr_1fr_1fr_auto] gap-3 px-4 py-2.5 text-xs font-bold ${tableHeaderBg} ${textMuted}`}>
-                    <span className="w-6" />
-                    <SortHeader field="name" label="姓名" sortField={sortField} sortDir={sortDir} onSort={handleSort} isLight={isLight} />
-                    <SortHeader field="studentId" label="学号" sortField={sortField} sortDir={sortDir} onSort={handleSort} isLight={isLight} />
-                    <SortHeader field="score" label="得分" sortField={sortField} sortDir={sortDir} onSort={handleSort} isLight={isLight} />
-                    <SortHeader field="time" label="提交时间" sortField={sortField} sortDir={sortDir} onSort={handleSort} isLight={isLight} />
-                    <span>操作</span>
-                  </div>
-                  {sortReports(group.reports).map((report) => (
-                    <div
-                      key={report.id}
-                      className={`grid grid-cols-[auto_1fr_1fr_1fr_1fr_auto] gap-3 px-4 py-3 text-sm items-center border-t ${tableBorder} ${tableRowHover} transition-colors`}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => toggleSelect(report.id)}
-                        className="w-6 flex justify-center"
-                      >
-                        {selectedIds.has(report.id)
-                          ? <CheckSquare className="w-4 h-4 text-blue-400" />
-                          : <Square className={`w-4 h-4 ${textMuted}`} />}
-                      </button>
-                      <span className={`font-medium ${textPrimary} truncate`}>{report.student_name || '-'}</span>
-                      <span className={`${textMuted} truncate`}>{report.student_id || '-'}</span>
-                      <span className={`font-bold font-mono ${textPrimary}`}>{formatScore(report.score)}</span>
-                      <span className={`${textMuted} text-xs`}>{formatFullDate(report.created_at)}</span>
-                      <div className="flex items-center gap-1">
-                        <ToolbarButton
-                          theme={theme}
-                          onClick={() => setPreviewReport(report)}
-                          title="预览成绩单"
-                        >
-                          <Eye className="w-3.5 h-3.5" />
-                        </ToolbarButton>
-                        <ToolbarButton
-                          theme={theme}
-                          onClick={() => downloadSingle(report)}
-                          title="下载成绩单"
-                        >
-                          <Download className="w-3.5 h-3.5" />
-                        </ToolbarButton>
-                        <ToolbarButton
-                          theme={theme}
-                          onClick={() => handleDeleteSingle(report)}
-                          title="删除成绩单"
-                        >
-                          <Trash2 className="w-3.5 h-3.5 text-red-400" />
-                        </ToolbarButton>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-        );
-      })}
-    </div>
-  );
-};
-
-// ─── Report Preview (rendered from report_json) ───
-
-const ReportPreview: React.FC<{ report: ExamReportRow; theme: 'light' | 'dark' }> = ({ report, theme }) => {
-  const isLight = theme === 'light';
-  const [collapsedQuestions, setCollapsedQuestions] = useState<Set<string>>(new Set());
-
-  const toggleQuestionCollapse = (questionId: string) => {
-    setCollapsedQuestions(prev => {
-      const next = new Set(prev);
-      if (next.has(questionId)) {
-        next.delete(questionId);
-      } else {
-        next.add(questionId);
-      }
-      return next;
-    });
-  };
-
-  const json = report.report_json;
-  const questions = json?.questions || [];
-  const results = json?.results || {};
-  const answers = json?.answers || {};
-  const totalPossible = questions.reduce((s, q) => s + (q.points || 0), 0);
-
-  const textMuted = isLight ? 'text-slate-500' : 'text-slate-400';
-  const textPrimary = isLight ? 'text-slate-900' : 'text-white';
-  const labelMuted = isLight ? 'text-slate-400' : 'text-slate-500';
-  const codeBlockClass = isLight
-    ? 'bg-slate-100 text-slate-800 rounded-lg p-3 text-xs leading-6 whitespace-pre-wrap break-all max-h-60 overflow-auto font-mono'
-    : 'bg-slate-950 text-slate-200 rounded-lg p-3 text-xs leading-6 whitespace-pre-wrap break-all max-h-60 overflow-auto font-mono';
-  const panelClass = isLight
-    ? 'bg-slate-50 border border-slate-200 rounded-lg p-3'
-    : 'bg-slate-900/50 border border-slate-800 rounded-lg p-3';
-  const strengthTone = isLight
-    ? 'border-emerald-200 bg-emerald-50'
-    : 'border-emerald-500/20 bg-emerald-500/10';
-  const issueTone = isLight
-    ? 'border-rose-200 bg-rose-50'
-    : 'border-rose-500/20 bg-rose-500/10';
-  const nextTone = isLight
-    ? 'border-blue-200 bg-blue-50'
-    : 'border-blue-500/20 bg-blue-500/10';
-
-  const getDeductionToneClass = (category: string) => {
-    if (isLight) {
-      switch (category) {
-        case 'syntax': return 'bg-amber-50 text-amber-700 border-amber-200';
-        case 'logic': return 'bg-rose-50 text-rose-700 border-rose-200';
-        case 'runtime': return 'bg-orange-50 text-orange-700 border-orange-200';
-        case 'style': return 'bg-sky-50 text-sky-700 border-sky-200';
-        default: return 'bg-slate-100 text-slate-700 border-slate-200';
-      }
-    }
-    switch (category) {
-      case 'syntax': return 'bg-amber-500/10 text-amber-300 border-amber-500/20';
-      case 'logic': return 'bg-rose-500/10 text-rose-300 border-rose-500/20';
-      case 'runtime': return 'bg-orange-500/10 text-orange-300 border-orange-500/20';
-      case 'style': return 'bg-sky-500/10 text-sky-300 border-sky-500/20';
-      default: return 'bg-slate-700/50 text-slate-300 border-slate-600/50';
-    }
-  };
-
-  return (
-    <div className="space-y-5">
-      {/* Header */}
-      <div className="text-center">
-        <h2 className={`text-xl font-bold ${textPrimary}`}>考试成绩单</h2>
-        <p className={`text-3xl font-bold text-blue-400 mt-2`}>
-          {json?.totalScore != null ? json.totalScore.toFixed(1) : '-'}
-          <span className={`text-lg font-normal ml-1 ${textMuted}`}>/ {totalPossible}</span>
-        </p>
       </div>
-
-      {/* Info grid */}
-      <div className={`grid grid-cols-2 gap-x-6 gap-y-2 text-sm ${panelClass}`}>
-        <InfoRow label="考生姓名" value={json?.studentName} />
-        <InfoRow label="考生学号" value={json?.studentId} />
-        <InfoRow label="考试名称" value={json?.examTitle} />
-        <InfoRow label="开始时间" value={json?.startTime ? new Date(json.startTime).toLocaleString('zh-CN') : '-'} />
-        <InfoRow label="完成时间" value={json?.endTime ? new Date(json.endTime).toLocaleString('zh-CN') : '-'} />
-        <InfoRow label="提交时间" value={new Date(report.created_at).toLocaleString('zh-CN')} />
-      </div>
-
-      {/* Review Summary */}
-      {json?.reviewSummary && (
-        <div className="space-y-3">
-          <p className={`text-sm leading-relaxed ${textMuted}`}>{json.reviewSummary.overview}</p>
-          <div className="grid grid-cols-3 gap-3 text-xs">
-            <div className={`${panelClass} ${strengthTone}`}>
-              <span className="font-bold block mb-1.5">做得好的点</span>
-              <ul className="space-y-1">
-                {json.reviewSummary.strengths.map((s, i) => (
-                  <li key={`s-${i}`}>- {s}</li>
-                ))}
-              </ul>
-            </div>
-            <div className={`${panelClass} ${issueTone}`}>
-              <span className="font-bold block mb-1.5">主要失分点</span>
-              <ul className="space-y-1">
-                {json.reviewSummary.weaknesses.map((w, i) => (
-                  <li key={`w-${i}`}>- {w}</li>
-                ))}
-              </ul>
-            </div>
-            <div className={`${panelClass} ${nextTone}`}>
-              <span className="font-bold block mb-1.5">下一步提高</span>
-              <ul className="space-y-1">
-                {json.reviewSummary.nextSteps.map((n, i) => (
-                  <li key={`n-${i}`}>- {n}</li>
-                ))}
-              </ul>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Per-question results */}
-      {questions.map((q, idx) => {
-        const res = results[q.id];
-        if (!res) return null;
-        const pts = Number(((res.score / 100) * (q.points || 0)).toFixed(1));
-        return (
-          <div key={q.id} className={panelClass}>
-            {/* Question header */}
-            <div
-              className="flex items-start justify-between mb-2 cursor-pointer select-none"
-              onClick={() => toggleQuestionCollapse(q.id)}
-            >
-              <div className="flex items-start gap-2">
-                <span className="mt-0.5">
-                  {collapsedQuestions.has(q.id) ? (
-                    <ChevronRight className="w-4 h-4" />
-                  ) : (
-                    <ChevronDown className="w-4 h-4" />
-                  )}
-                </span>
-                <div>
-                  <span className={`font-bold ${textPrimary}`}>第{idx + 1}题：{q.title}</span>
-                  <div className={`flex flex-wrap gap-2 mt-1 text-xs ${textMuted}`}>
-                    <span>{q.difficulty}</span>
-                    <span>满分 {q.points} 分</span>
-                    <span>得分 <span className="font-bold">{pts}</span> 分</span>
-                    <span>评分 {res.score}%</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Collapsible detail content */}
-            {!collapsedQuestions.has(q.id) && (
-              <>
-            {/* Question description */}
-            <p className={`text-xs whitespace-pre-wrap leading-relaxed mb-3 ${textMuted}`}>{q.description}</p>
-
-            {/* Question image */}
-            {q.imageUrl && (
-              <div className="mb-3">
-                <CachedImage
-                  src={q.imageUrl}
-                  alt={`${q.title} 配图`}
-                  referrerPolicy="no-referrer"
-                  className={`rounded-lg border max-w-full max-h-[300px] ${isLight ? 'border-slate-200' : 'border-slate-700'}`}
-                />
-              </div>
-            )}
-
-            {/* Skill completion bars */}
-            {res.skillCompletions && res.skillCompletions.length > 0 ? (
-              <div className="space-y-1.5 mb-3">
-                <span className={`text-xs font-bold ${textMuted}`}>能力完成度</span>
-                {res.skillCompletions.map((skill) => {
-                  const rubricDef = res.rubricUsed?.find(r => r.skillId === skill.skillId);
-                  const earnedPct = Math.round(skill.completion * 100);
-                  const barColor = earnedPct >= 80 ? 'bg-emerald-500' : earnedPct >= 50 ? 'bg-yellow-500' : 'bg-red-500';
-                  return (
-                    <div key={skill.skillId} className="flex items-center gap-2">
-                      <span className={`text-xs truncate w-28 ${textMuted}`} title={rubricDef?.description}>{rubricDef?.description || skill.skillId}</span>
-                      <div className={`flex-1 h-1.5 rounded-full overflow-hidden ${isLight ? 'bg-slate-200' : 'bg-slate-700'}`}>
-                        <div className={`h-full ${barColor} rounded-full`} style={{ width: `${earnedPct}%` }} />
-                      </div>
-                      <span className={`text-xs w-8 text-right ${textMuted}`}>{earnedPct}%</span>
-                      {rubricDef && (
-                        <span className={`text-xs w-14 text-right ${textMuted}`}>
-                          {Math.round(rubricDef.score * skill.completion)}/{rubricDef.score}
-                        </span>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            ) : res.blank ? (
-              <div className={`text-xs px-2.5 py-1 rounded-full border inline-block mb-3 ${
-                isLight
-                  ? 'border-slate-200 bg-slate-100 text-slate-500'
-                  : 'border-slate-700 bg-slate-800/50 text-slate-500'
-              }`}>本题暂未作答</div>
-            ) : (
-              /* Legacy deduction tags for old reports */
-              <div className="flex flex-wrap gap-2 mb-3">
-                {res.detectedTags && res.detectedTags.length > 0 ? (
-                  res.detectedTags.map((tag) => (
-                    <div key={tag.code} className={`text-xs px-2.5 py-1 rounded-full border ${getDeductionToneClass(tag.category)}`} title={tag.evidence}>
-                      {tag.label} (-{tag.weight}%)
-                    </div>
-                  ))
-                ) : (
-                  <div className={`text-xs px-2.5 py-1 rounded-full border ${
-                    isLight
-                      ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                      : 'border-emerald-500/20 bg-emerald-500/10 text-emerald-300'
-                  }`}>未命中固定扣分标签</div>
-                )}
-              </div>
-            )}
-
-            {/* Light deduction tags */}
-            {res.lightDeductions && res.lightDeductions.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 mb-3">
-                {res.lightDeductions.map((ded) => (
-                  <div key={ded.code} className={`text-xs px-2 py-0.5 rounded-full border ${getDeductionToneClass(ded.category)}`} title={ded.evidence}>
-                    {ded.label} (-{ded.weight})
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {/* Summary grid */}
-            <div className="grid grid-cols-3 gap-2 text-xs mb-2">
-              <div className={`${panelClass} ${strengthTone}`}>
-                <span className="font-bold">做得好的点</span>
-                <p className="mt-1">{res.summary?.highlights || '-'}</p>
-              </div>
-              <div className={`${panelClass} ${issueTone}`}>
-                <span className="font-bold">主要失分点</span>
-                <p className="mt-1">{res.summary?.mainIssues || '-'}</p>
-              </div>
-              <div className={`${panelClass} ${nextTone}`}>
-                <span className="font-bold">下一步提高</span>
-                <p className="mt-1">{res.summary?.nextSteps || '-'}</p>
-              </div>
-            </div>
-
-            {/* Skill completion evidence */}
-            {res.skillCompletions && res.skillCompletions.some(s => s.evidence) && (
-              <div className={`p-3 rounded-lg border mb-2 ${isLight ? 'bg-slate-50 border-slate-200' : 'bg-slate-950/60 border-slate-800'}`}>
-                <span className={`font-bold block mb-1.5 text-xs ${textPrimary}`}>能力评估依据</span>
-                <ul className={`space-y-1.5 text-xs ${textMuted}`}>
-                  {res.skillCompletions.filter(s => s.evidence).map((skill) => (
-                    <li key={skill.skillId} className="leading-relaxed">
-                      <span className={textPrimary}>{res.rubricUsed?.find(r => r.skillId === skill.skillId)?.description || skill.skillId}：</span>
-                      {skill.evidence}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-
-            {/* Light deduction evidence */}
-            {res.lightDeductions && res.lightDeductions.length > 0 && (
-              <div className={`p-3 rounded-lg border mb-2 ${isLight ? 'bg-slate-50 border-slate-200' : 'bg-slate-950/60 border-slate-800'}`}>
-                <span className={`font-bold block mb-1.5 text-xs ${textPrimary}`}>轻量扣分证据</span>
-                <ul className={`space-y-1.5 text-xs ${textMuted}`}>
-                  {res.lightDeductions.map((ded) => (
-                    <li key={ded.code} className="leading-relaxed">
-                      <span className={textPrimary}>{ded.label}：</span>{ded.evidence}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-
-            {/* Legacy deduction evidence for old reports */}
-            {(!res.skillCompletions || res.skillCompletions.length === 0) && (!res.lightDeductions || res.lightDeductions.length === 0) && res.detectedTags && res.detectedTags.length > 0 && (
-              <div className={`p-3 rounded-lg border mb-2 ${isLight ? 'bg-slate-50 border-slate-200' : 'bg-slate-950/60 border-slate-800'}`}>
-                <span className={`font-bold block mb-1.5 text-xs ${textPrimary}`}>扣分证据</span>
-                <ul className={`space-y-1.5 text-xs ${textMuted}`}>
-                  {res.detectedTags.map((tag) => (
-                    <li key={tag.code} className="leading-relaxed">
-                      <span className={textPrimary}>{tag.label}：</span>{tag.evidence}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-
-            {/* Code diff / student answer */}
-            {res.correctedAnswer ? (
-              (() => {
-                const studentAnswer = (answers[q.id] ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trimEnd();
-                const normalizedCorrected = (res.correctedAnswer ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trimEnd();
-                const isIdentical = studentAnswer === normalizedCorrected;
-                return isIdentical ? (
-                  <div className={`mt-3 p-4 rounded-xl border ${isLight ? 'bg-emerald-50 border-emerald-200' : 'bg-emerald-500/10 border-emerald-500/20'}`}>
-                    <span className={`font-bold block mb-2 ${textPrimary}`}>考生作答 vs AI 参考答案</span>
-                    <div className={`flex items-center gap-2 text-xs mb-3 ${isLight ? 'text-emerald-700' : 'text-emerald-300'}`}>
-                      <CheckCircle className="w-4 h-4" /> 答案与参考答案完全一致
-                    </div>
-                    <pre className={codeBlockClass}>{answers[q.id]}</pre>
-                  </div>
-                ) : (
-                  <div className="mt-3">
-                    <CodeDiffViewer
-                      original={answers[q.id] ?? ''}
-                      modified={res.correctedAnswer ?? ''}
-                      theme={theme}
-                      title="答案对比"
-                    />
-                    <div className="flex mt-1.5">
-                      <span className={`flex-1 text-center text-[11px] ${labelMuted}`}>学生作答</span>
-                      <span className={`flex-1 text-center text-[11px] ${labelMuted}`}>AI 参考答案</span>
-                    </div>
-                  </div>
-                );
-              })()
-            ) : (
-              answers[q.id] ? (
-                <div className={`mt-3 p-4 rounded-xl border ${isLight ? 'bg-white/90 border-slate-200' : 'bg-slate-900/70 border-slate-800'}`}>
-                  <span className={`font-bold block mb-2 ${textPrimary}`}>学生作答</span>
-                  <pre className={codeBlockClass}>{answers[q.id]}</pre>
-                </div>
-              ) : null
-            )}
-              </>
-            )}
-          </div>
-        );
-      })}
-    </div>
+    </td>
   );
-};
-
-// ─── Generate TXT from JSON (fallback when report_url is unavailable) ───
-
-function generateTxtFromJson(report: ExamReportRow): string {
-  const json = report.report_json;
-  if (!json) return '无报告数据';
-
-  const lines: string[] = [];
-  const questions = json.questions || [];
-  const results = json.results || {};
-  const answers = json.answers || {};
-
-  lines.push("================================================================");
-  lines.push("               PYTHON 智能考试系统 - 考试报告");
-  lines.push("================================================================");
-  lines.push(`考生姓名: ${json.studentName || report.student_name || '-'}`);
-  lines.push(`考生学号: ${json.studentId || report.student_id || '-'}`);
-  lines.push(`考试科目: ${json.examTitle || '-'}`);
-  lines.push(`开始时间: ${json.startTime ? new Date(json.startTime).toLocaleString() : '-'}`);
-  lines.push(`完成时间: ${json.endTime ? new Date(json.endTime).toLocaleString() : '-'}`);
-  lines.push(`最终得分: ${(json.totalScore ?? 0).toFixed(1)} 分`);
-  lines.push("================================================================");
-
-  if (json.reviewSummary) {
-    lines.push("[阅卷总结]");
-    lines.push(`总体评价: ${json.reviewSummary.overview}`);
-    lines.push(`做得好的点: ${json.reviewSummary.strengths.join("；")}`);
-    lines.push(`主要失分点: ${json.reviewSummary.weaknesses.join("；")}`);
-    lines.push(`下一步提高: ${json.reviewSummary.nextSteps.join("；")}`);
-    lines.push("================================================================");
-  }
-  lines.push("");
-
-  questions.forEach((q, idx) => {
-    const res = results[q.id];
-    if (!res) return;
-    lines.push(`题目 ${idx + 1}: ${q.title} (${q.difficulty}) - [${q.points}分]`);
-    lines.push(`----------------------------------------------------------------`);
-    lines.push(`[题目内容]`);
-    lines.push(q.description);
-    lines.push("");
-    lines.push(`[学生代码]`);
-    lines.push(answers[q.id] || "(未作答)");
-    lines.push("");
-    lines.push(`[能力得分]: ${res.skillScore} / 100`);
-    lines.push(`[最终得分]: ${res.score} / 100`);
-
-    if (res.skillCompletions && res.skillCompletions.length > 0) {
-      lines.push("[能力完成度]");
-      res.skillCompletions.forEach((skill) => {
-        const def = res.rubricUsed.find(r => r.skillId === skill.skillId);
-        lines.push(`- ${def?.description || skill.skillId}: ${Math.round(skill.completion * 100)}% (${def ? Math.round(def.score * skill.completion) : '?'}/${def?.score || '?'}分)`);
-      });
-    }
-    lines.push(`[做得好的点]: ${res.summary.highlights}`);
-    lines.push(`[主要失分点]: ${res.summary.mainIssues}`);
-    lines.push(`[下一步提高]: ${res.summary.nextSteps}`);
-    if (res.correctedAnswer) {
-      lines.push(`[AI 修正版参考答案]`);
-      lines.push(res.correctedAnswer);
-    }
-    lines.push("");
-  });
-
-  lines.push("================================================================");
-  lines.push("End of Report");
-  return lines.join("\n");
 }
 
-const InfoRow: React.FC<{ label: string; value?: string | null }> = ({ label, value }) => (
-  <div className="flex gap-2">
-    <span className="text-slate-500 shrink-0">{label}：</span>
-    <span className="text-slate-300 truncate">{value || '-'}</span>
-  </div>
-);
-
-type SortField = 'name' | 'studentId' | 'score' | 'time';
-
-const SortHeader: React.FC<{
-  field: SortField; label: string;
-  sortField: SortField; sortDir: 'asc' | 'desc';
-  onSort: (f: SortField) => void;
+interface RowProps {
+  row: ReportListItem;
   isLight: boolean;
-}> = ({ field, label, sortField, sortDir, onSort, isLight }) => {
-  const active = sortField === field;
+  selected: boolean;
+  busy: boolean;
+  onToggle: (id: number) => void;
+  onOpen: (row: ReportListItem) => void;
+  onDownload: (rows: ReportListItem[]) => void;
+  onDelete: (rows: ReportListItem[]) => void;
+}
+
+const ReportRow = memo(function ReportRow({
+  row, isLight, selected, busy, onToggle, onOpen, onDownload, onDelete
+}: RowProps) {
+  const network = summarizeNetwork(row.ip_records);
+  const muted = isLight ? 'text-slate-600' : 'text-slate-300';
+  const action = isLight ? 'hover:bg-blue-100 hover:text-blue-800' : 'hover:bg-slate-700 hover:text-blue-200';
+  const name = row.student_name || '—';
   return (
-    <button
-      type="button"
-      onClick={() => onSort(field)}
-      className={`flex items-center gap-1 transition-colors ${isLight ? 'hover:text-slate-900' : 'hover:text-white'}`}
+    <tr
+      data-testid="report-row" data-report-id={row.id}
+      className={`h-10 border-t ${isLight
+        ? 'border-slate-200 hover:bg-slate-100 focus-within:bg-slate-100'
+        : 'border-slate-700 hover:bg-slate-800 focus-within:bg-slate-800'}
+        ${selected ? (isLight ? 'bg-blue-50' : 'bg-blue-950/50') : ''}`}
     >
-      {label}
-      {active && (
-        sortDir === 'asc'
-          ? <ArrowUp className="w-3 h-3 text-blue-400" />
-          : <ArrowDown className="w-3 h-3 text-blue-400" />
-      )}
+      <td className="text-center">
+        <input type="checkbox" data-testid="report-select" aria-label={`选择${name} ${row.student_id}`}
+          className="h-4 w-4 cursor-pointer align-middle accent-blue-600"
+          checked={selected} onChange={() => onToggle(row.id)} />
+      </td>
+      <td>
+        <button type="button" data-testid="report-name" title={name} onClick={() => onOpen(row)}
+          className={`block w-full truncate rounded text-left font-medium hover:underline ${isLight ? 'text-blue-700' : 'text-blue-300'}`}>
+          {name}
+        </button>
+      </td>
+      <td className="truncate" title={row.student_id}>{row.student_id || '—'}</td>
+      <td data-testid="report-score" className="text-right !pr-5">
+        {row.grading_status === 'graded' ? (
+          <strong>{row.score.toFixed(1)}</strong>
+        ) : (
+          <>待评分{row.score > 0 && <span className={muted}>（{row.score.toFixed(1)}）</span>}</>
+        )}
+      </td>
+      <TimeCell value={startedAt(row)} />
+      <TimeCell value={submittedAt(row)} />
+      <NetworkCell testId="report-public-ip" values={network.publicIps} />
+      <NetworkCell testId="report-lan-ip" values={network.lanIps} />
+      <NetworkCell testId="report-device" values={network.deviceNames} />
+      <td data-testid="report-focus-loss" className="text-center">{network.focusLossCount ?? '—'}</td>
+      <td>
+        <div className={`flex justify-center ${muted} [&>button]:rounded-md [&>button]:p-1.5 [&>button]:transition-colors`}>
+          <button type="button" data-testid="report-open" title="查看" aria-label="查看"
+            className={action} onClick={() => onOpen(row)}><Eye size={16} /></button>
+          <button type="button" data-testid="report-download" title="下载" aria-label="下载"
+            disabled={busy} className={action} onClick={() => onDownload([row])}><Download size={16} /></button>
+          <button type="button" data-testid="report-delete" title="删除" aria-label="删除"
+            disabled={busy} className={isLight ? 'hover:bg-red-100 hover:text-red-800' : 'hover:bg-red-950 hover:text-red-200'}
+            onClick={() => onDelete([row])}><Trash2 size={16} /></button>
+        </div>
+      </td>
+    </tr>
+  );
+});
+
+function ExamHeader({ group, open, onToggle, isLight, busy }: {
+  group: ExamGroup;
+  open: boolean;
+  onToggle: () => void;
+  isLight: boolean;
+  busy: boolean;
+}) {
+  const { title, reports, studentCount, averageScore, pendingCount, firstStart, lastSubmit } = group;
+  const accent = isLight ? 'text-blue-700' : 'text-blue-300';
+  return (
+    <button type="button" data-testid="exam-group-toggle" aria-expanded={open} disabled={busy} onClick={onToggle}
+      className={`flex w-full items-center gap-3 p-4 text-left transition-colors ${isLight ? 'hover:bg-slate-50' : 'hover:bg-slate-800'}`}>
+      <span className={`shrink-0 rounded-lg p-2.5 ${accent} ${isLight ? 'bg-blue-50' : 'bg-blue-500/10'}`}>
+        <FileText size={20} />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-lg font-bold" title={title}>{title}</span>
+        <span className={`mt-1 flex flex-wrap items-center gap-x-5 gap-y-1 text-xs ${isLight ? 'text-slate-600' : 'text-slate-300'}`}>
+          <span>{reports.length} 份</span>
+          <span className="flex items-center gap-1"><Users size={14} />{studentCount} 名学生</span>
+          <span className={`font-semibold ${accent}`}>平均 {averageScore?.toFixed(1) ?? '—'}</span>
+          {pendingCount > 0 && <span>待评分 {pendingCount}</span>}
+          <span className="flex items-center gap-1">
+            <Calendar size={14} />
+            {formatDateTime(firstStart)} 至 {formatDateTime(lastSubmit)}
+          </span>
+        </span>
+      </span>
+      {open ? <ChevronDown size={20} /> : <ChevronRight size={20} />}
     </button>
   );
-};
+}
 
-export default ReportManager;
+function GradeDialog({ rows, aiProvider, isLight, onSaved, onClose }: {
+  rows: ReportListItem[];
+  aiProvider: AiProvider;
+  isLight: boolean;
+  onSaved: OnSaved;
+  onClose: (summary: string) => void;
+}) {
+  const [done, setDone] = useState(0);
+  const [running, setRunning] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [summary, setSummary] = useState('');
+  const stop = useRef(false);
+  const mounted = useRef(true);
+
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  const start = async () => {
+    setRunning(true);
+    let next = 0;
+    let graded = 0;
+    let pending = 0;
+    let failed = 0;
+    let firstError = '';
+
+    const worker = async () => {
+      while (mounted.current && !stop.current && next < rows.length) {
+        const { id, student_name } = rows[next++];
+        try {
+          const report = (await getReports([id])).get(id);
+          if (!mounted.current) return;
+          if (!report) throw new Error('找不到这份答卷，请刷新列表。');
+          if (!report.questions?.length || !report.answers) throw new Error('答卷缺少题目或作答记录。');
+          const sheet = await regradeReport(report, aiProvider, { onlyUngraded: true });
+          if (!mounted.current) return;
+          const saved = await saveReportGrading(id, report, sheet);
+          if (!mounted.current) return;
+          onSaved(id, saved);
+          if (saved.gradingStatus === 'graded') graded++;
+          else pending++;
+        } catch (error) {
+          if (!mounted.current) return;
+          failed++;
+          if (!firstError) firstError = `${student_name}：${describeAdminError(error)}`;
+        }
+        setDone(count => count + 1);
+      }
+    };
+
+    await Promise.all([worker(), worker()]);
+    if (!mounted.current) return;
+    let result = `${graded} 份评完，${pending} 份还有题目没评上`;
+    if (failed) result += `，${failed} 份失败`;
+    if (next < rows.length) result += `，${rows.length - next} 份未开始`;
+    if (firstError) result += `。${firstError}`;
+    setSummary(result);
+    setRunning(false);
+  };
+
+  return (
+    <ReportDialog testId="grade-dialog" title="给待评分的答卷评分" isLight={isLight} locked={running} onClose={() => onClose(summary)}
+      footer={running ? (
+        <Button data-testid="grade-stop" variant="secondary" disabled={stopping}
+          onClick={() => { stop.current = true; setStopping(true); }}>
+          {stopping ? '正在停止' : '停止'}
+        </Button>
+      ) : summary ? (
+        <Button onClick={() => onClose(summary)}>关闭</Button>
+      ) : (
+        <>
+          <Button variant="secondary" onClick={() => onClose('')}>取消</Button>
+          <Button data-testid="grade-start" onClick={start}>开始评分</Button>
+        </>
+      )}>
+      {summary ? (
+        <p role="status" data-testid="grade-summary">{summary}</p>
+      ) : running ? (
+        <div className="space-y-2">
+          <p role="status">已完成 {done}/{rows.length}</p>
+          <progress className="w-full accent-blue-600" value={done} max={rows.length} />
+          {stopping && <p>正在等待已开始的答卷评完。</p>}
+        </div>
+      ) : (
+        <p>本场考试有 {rows.length} 份待评分答卷。学生的答案将发送给 AI 评分，已评完的题目保留原分数。</p>
+      )}
+    </ReportDialog>
+  );
+}
+
+export default function ReportManager({ theme, aiProvider }: ReportManagerProps) {
+  const isLight = theme === 'light';
+  const [reports, setReports] = useState<ReportListItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [open, setOpen] = useState<string | null>(null);
+  const [query, setQuery] = useState('');
+  const [pendingOnly, setPendingOnly] = useState(false);
+  const [sort, setSort] = useState<{ field: SortField; direction: SortDirection }>({ field: 'studentId', direction: 'asc' });
+  const [selected, setSelected] = useState(new Set<number>());
+  const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [preview, setPreview] = useState<ReportListItem | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ReportListItem[] | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [gradeTarget, setGradeTarget] = useState<ReportListItem[] | null>(null);
+  const mounted = useRef(true);
+  const request = useRef(0);
+
+  const reload = useCallback(async (notice = '') => {
+    const current = ++request.current;
+    setLoading(true);
+    setError(null);
+    setMessage(notice);
+    setSelected(new Set());
+    try {
+      const rows = await listReports();
+      if (current === request.current) setReports(rows);
+    } catch (err) {
+      if (current === request.current) setError(describeAdminError(err));
+    } finally {
+      if (current === request.current) setLoading(false);
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      request.current++;
+    };
+  }, []);
+  useEffect(() => { reload(); }, [reload]);
+
+  const groups = useMemo(() => groupReports(reports), [reports]);
+  const active = groups.find(group => group.title === open);
+  const visible = useMemo(() => {
+    if (!active) return [];
+    const filtered = active.reports.filter(row =>
+      (!pendingOnly || row.grading_status === 'pending') && (!query || matchesSearch(row, query))
+    );
+    return sortReports(filtered, sort.field, sort.direction);
+  }, [active, query, pendingOnly, sort]);
+
+  // Grading can also move a selected sheet out of the pending filter.
+  const chosen = visible.filter(row => selected.has(row.id));
+  const exportRows = chosen.length ? chosen : visible;
+  const allSelected = visible.length > 0 && chosen.length === visible.length;
+
+  const toggleRow = useCallback((id: number) => {
+    setSelected(previous => {
+      const next = new Set(previous);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const onSaved: OnSaved = (id, saved) => {
+    setReports(previous => previous.map(row => row.id === id
+      ? { ...row, score: saved.score, grading_status: saved.gradingStatus }
+      : row));
+  };
+
+  const exportTable = async () => {
+    if (!open || !exportRows.length || busy) return;
+    setBusy(true);
+    setMessage('正在导出表格…');
+    try {
+      const blob = await buildWorkbook(buildReportSheets(exportRows));
+      if (!mounted.current) return;
+      downloadBlob(`${safeFileName(open)}_成绩表.xlsx`, blob);
+      setMessage(`已导出 ${exportRows.length} 份成绩`);
+    } catch (err) {
+      if (mounted.current) setMessage(describeAdminError(err));
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+  };
+
+  const download = useCallback(async (rows: ReportListItem[]) => {
+    if (!open || !rows.length) return;
+    setBusy(true);
+    const progress = (done: number) => {
+      if (mounted.current) setMessage(`正在准备 ${done}/${rows.length}`);
+    };
+    progress(0);
+    try {
+      const details = await getReports(rows.map(row => row.id), progress);
+      if (!mounted.current) return;
+      const files = rows.map(row => {
+        const report = details.get(row.id);
+        if (!report) throw new Error(`找不到${row.student_name}的答卷，请刷新列表后重试。`);
+        return reportFile(row, report);
+      });
+      if (files.length === 1) {
+        downloadText(files[0]);
+      } else {
+        const zip = await zipTextFiles(files);
+        if (!mounted.current) return;
+        downloadBlob(`${safeFileName(open)}_成绩单.zip`, zip);
+      }
+      setMessage(`已下载 ${files.length} 份成绩单`);
+    } catch (err) {
+      if (mounted.current) setMessage(describeAdminError(err));
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+  }, [open]);
+
+  const remove = async () => {
+    if (!deleteTarget || deleting) return;
+    setDeleting(true);
+    try {
+      const ids = new Set(await deleteReports(deleteTarget.map(row => row.id)));
+      if (!mounted.current) return;
+      setReports(previous => previous.filter(row => !ids.has(row.id)));
+      setSelected(previous => new Set([...previous].filter(id => !ids.has(id))));
+      setMessage(`已删除 ${ids.size} 份成绩单`);
+    } catch (err) {
+      if (mounted.current) reload(`删除失败：${describeAdminError(err)}`);
+    } finally {
+      if (mounted.current) {
+        setDeleting(false);
+        setDeleteTarget(null);
+      }
+    }
+  };
+
+  const border = isLight ? 'border-slate-200' : 'border-slate-700';
+  const card = isLight ? 'bg-white text-slate-900' : 'bg-slate-900 text-slate-100';
+  const muted = isLight ? 'text-slate-600' : 'text-slate-300';
+  const status = message && (
+    <p role="status" data-testid="report-message" className={`break-words px-4 py-2 text-sm ${muted}`}>{message}</p>
+  );
+
+  return (
+    <div data-testid="report-manager"
+      className={`w-full min-w-0 space-y-3 tabular-nums ${muted} [&_:focus-visible]:outline [&_:focus-visible]:outline-2 [&_:focus-visible]:-outline-offset-2
+        ${isLight ? '[&_:focus-visible]:outline-blue-700' : '[&_:focus-visible]:outline-blue-300'}
+        [&_button.bg-blue-600:focus-visible]:!outline-white [&_button.bg-red-600:focus-visible]:!outline-white
+        [&_button:disabled]:cursor-not-allowed [&_button:disabled]:!opacity-100`}>
+      <div className="flex justify-end">
+        <ToolbarButton theme={theme} data-testid="reports-reload" disabled={loading || busy} onClick={() => reload()}>
+          <RefreshCw size={14} />刷新
+        </ToolbarButton>
+      </div>
+      {(!active || error !== null) && status}
+      {loading ? (
+        <div data-testid="reports-loading" role="status" className="flex items-center justify-center gap-2 py-20">
+          <Loader2 size={20} className="animate-spin" />正在加载成绩数据…
+        </div>
+      ) : error !== null ? (
+        <div data-testid="reports-error" className="flex flex-col items-center gap-4 py-20">
+          <p className="break-all">{error}</p>
+          <Button className="hover:!bg-blue-700" onClick={() => reload()}>重新加载</Button>
+        </div>
+      ) : !groups.length ? (
+        <div data-testid="reports-empty" className="flex flex-col items-center gap-3 py-20">
+          <FileText size={32} />暂无考试成绩记录
+        </div>
+      ) : groups.map(group => (
+        <section key={group.title} data-testid="exam-group" data-title={group.title}
+          className={`overflow-hidden rounded-xl border ${card} ${border}`}>
+          <ExamHeader group={group} isLight={isLight} busy={busy} open={active === group} onToggle={() => {
+            setOpen(active === group ? null : group.title);
+            setQuery('');
+            setPendingOnly(false);
+            setSelected(new Set());
+            setSort({ field: 'studentId', direction: 'asc' });
+            setMessage('');
+          }} />
+          {active === group && (
+            <div className={`border-t ${border}`}>
+              {status}
+              <div className={`flex flex-wrap items-center gap-2 px-3 py-3 text-xs [&>button.border:disabled]:border-dashed
+                ${isLight ? '[&>button.border:disabled]:!bg-slate-100 [&>button.border:disabled]:!text-slate-600' : '[&>button.border:disabled]:!bg-slate-800 [&>button.border:disabled]:!text-slate-400'}`}>
+                <label className={`flex h-8 min-w-[218px] flex-1 items-center gap-2 rounded-lg border px-2 focus-within:border-blue-500 ${border}`}>
+                  <Search className={muted} size={15} />
+                  <input type="search" data-testid="report-search" aria-label="搜索姓名、学号、IP 或电脑名"
+                    placeholder="搜索姓名、学号、IP 或电脑名" value={query}
+                    className={`h-full min-w-0 flex-1 bg-transparent ${isLight ? 'placeholder:text-slate-600' : 'placeholder:text-slate-400'}`}
+                    onChange={event => { setQuery(event.target.value); setSelected(new Set()); }} />
+                </label>
+                <div className="flex gap-1">
+                  {[false, true].map(pending => (
+                    <ToolbarButton key={String(pending)} theme={theme} active={pendingOnly === pending}
+                      data-testid={pending ? 'filter-pending' : 'filter-all'} aria-pressed={pendingOnly === pending}
+                      onClick={() => {
+                        if (pendingOnly !== pending) setSelected(new Set());
+                        setPendingOnly(pending);
+                      }}>
+                      {pending ? '待评分' : '全部'}
+                    </ToolbarButton>
+                  ))}
+                </div>
+                <ToolbarButton theme={theme} data-testid="export-table" disabled={!exportRows.length || busy} onClick={exportTable}>
+                  <FileSpreadsheet size={14} />导出表格（{exportRows.length}）
+                </ToolbarButton>
+                <ToolbarButton theme={theme} data-testid="download-selected" disabled={!chosen.length || busy} onClick={() => download(chosen)}>
+                  <Download size={14} />下载成绩单
+                </ToolbarButton>
+                <ToolbarButton theme={theme} data-testid="delete-selected" disabled={!chosen.length || busy}
+                  className={isLight ? 'enabled:!text-red-700 enabled:hover:!border-red-400' : 'enabled:!text-red-300 enabled:hover:border-red-400'}
+                  onClick={() => setDeleteTarget(chosen)}>
+                  <Trash2 size={14} />删除
+                </ToolbarButton>
+                {group.pendingCount > 0 && (
+                  <Button type="button" data-testid="grade-pending" disabled={busy}
+                    className="h-8 !px-3 !text-xs hover:!bg-blue-700"
+                    onClick={() => setGradeTarget(group.reports.filter(row => row.grading_status === 'pending'))}>
+                    给待评分的答卷评分
+                  </Button>
+                )}
+              </div>
+              <div className={`custom-scrollbar max-h-[clamp(14rem,calc(100vh-22rem),44rem)] scroll-pt-10 overflow-auto border-t ${border}`}>
+                <table aria-label={`${group.title}成绩`}
+                  className="w-full min-w-[960px] table-fixed whitespace-nowrap text-left text-xs xl:text-[13px] [&_td]:px-1 [&_th]:px-1">
+                  <thead className={`sticky top-0 z-10 shadow-sm ${isLight ? 'bg-slate-100' : 'bg-slate-800'} ${muted}`}>
+                    <tr>
+                      <th scope="col" className="w-9 text-center">
+                        <input type="checkbox" data-testid="select-all" aria-label="全选当前显示的答卷"
+                          className="h-4 w-4 cursor-pointer align-middle accent-blue-600"
+                          ref={node => { if (node) node.indeterminate = chosen.length > 0 && !allSelected; }}
+                          checked={allSelected} disabled={!visible.length}
+                          onChange={() => setSelected(new Set(allSelected ? [] : visible.map(row => row.id)))} />
+                      </th>
+                      {columns.map(([field, label, width]) => {
+                        const sorted = sort.field === field;
+                        return (
+                          <th key={field} scope="col" style={{ width }} className={field === 'score' ? '!pr-5' : undefined}
+                            aria-sort={sorted ? (sort.direction === 'asc' ? 'ascending' : 'descending') : 'none'}>
+                            <button type="button" data-testid={`sort-${field}`}
+                              className={`flex h-10 w-full items-center gap-0.5 hover:underline ${field === 'score' ? 'justify-end' : ''}`}
+                              onClick={() => setSort({ field, direction: sorted && sort.direction === 'asc' ? 'desc' : 'asc' })}>
+                              {label}
+                              {sorted && (sort.direction === 'asc' ? <ArrowUp size={13} /> : <ArrowDown size={13} />)}
+                            </button>
+                          </th>
+                        );
+                      })}
+                      <th scope="col" className="w-[92px] text-center">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visible.map(row => (
+                      <ReportRow key={row.id} row={row} selected={selected.has(row.id)} isLight={isLight}
+                        onToggle={toggleRow} onOpen={setPreview} onDelete={setDeleteTarget} onDownload={download} busy={busy} />
+                    ))}
+                    {!visible.length && <tr><td colSpan={11} className="py-10 text-center">没有符合条件的答卷</td></tr>}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </section>
+      ))}
+      {deleteTarget && (
+        <ReportDialog testId="delete-dialog" title="确认删除" isLight={isLight} locked={deleting} onClose={() => setDeleteTarget(null)}
+          footer={
+            <>
+              <Button variant="secondary" disabled={deleting} onClick={() => setDeleteTarget(null)}>取消</Button>
+              <Button data-testid="delete-confirm" variant="danger" isLoading={deleting} onClick={remove}>确认删除</Button>
+            </>
+          }>
+          <p>确定删除“{open}”中{deleteTarget.slice(0, 3).map(row => row.student_name || row.student_id).join('、')}
+            {deleteTarget.length > 3 ? ' 等 ' : ' 共 '}{deleteTarget.length} 份成绩单吗？</p>
+          <p className="mt-2">删除后不能恢复，答案和 IP 记录会一起删除。</p>
+        </ReportDialog>
+      )}
+      {gradeTarget && (
+        <GradeDialog rows={gradeTarget} aiProvider={aiProvider} isLight={isLight} onSaved={onSaved}
+          onClose={summary => { setGradeTarget(null); if (summary) void reload(summary); }} />
+      )}
+      {preview && (
+        <ReportPreview row={preview} theme={theme} aiProvider={aiProvider} onSaved={onSaved}
+          onOutdated={() => void reload()} onClose={() => setPreview(null)} />
+      )}
+    </div>
+  );
+}

@@ -70,7 +70,8 @@ const normalizeManualPaperQuestions = (
 
 export const normalizeExamConfig = (rawConfig?: Partial<ExamConfig> | null): ExamConfig => {
   const baseConfig = DEFAULT_CONFIG as ExamConfig;
-  const questionBank = Array.isArray(rawConfig?.questionBank) ? rawConfig.questionBank : baseConfig.questionBank;
+  // The built-in questions are only a start for an empty system. They must never fill gaps in a real exam.
+  const questionBank = rawConfig ? rawConfig.questionBank ?? [] : baseConfig.questionBank;
   const ruleSettings = normalizeRuleSettings(rawConfig?.ruleSettings);
 
   return {
@@ -127,6 +128,24 @@ export const buildManualQuestions = (
     });
     return acc;
   }, []);
+};
+
+/** Says why no exam can start with this configuration, or null when everything is fine. */
+export const describePaperProblem = (config: ExamConfig): string | null => {
+  if (!config.examTitle.trim()) return "考试名称还没有填。";
+  if (!(config.duration > 0)) return "考试时长要大于 0 分钟。";
+  if (config.assemblyMode === "manual") {
+    return config.manualPaperQuestions.length > 0 ? null : "当前试卷还没有选题目。";
+  }
+  const rules = DIFFICULTIES.map((difficulty) => ({
+    difficulty,
+    needed: config.ruleSettings[difficulty].count,
+    available: config.questionBank.filter((question) => question.difficulty === difficulty).length
+  }));
+  if (rules.every(({ needed }) => needed === 0)) return "随机组卷的题数都是 0。";
+  const short = rules.filter(({ needed, available }) => needed > available);
+  if (short.length === 0) return null;
+  return `题库里的题不够：${short.map(({ difficulty, needed, available }) => `${difficulty}题要 ${needed} 道，只有 ${available} 道`).join("；")}。`;
 };
 
 export const buildExamQuestions = (config: ExamConfig): Question[] => {

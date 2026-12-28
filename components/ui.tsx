@@ -51,7 +51,7 @@ export const Badge: React.FC<{ children: React.ReactNode, color: 'green' | 'yell
   };
   
   return (
-    <span className={`text-[10px] px-2 py-0.5 rounded border ${colors[color]} font-medium uppercase tracking-wider`}>
+    <span className={`shrink-0 whitespace-nowrap text-[10px] px-2 py-0.5 rounded border ${colors[color]} font-medium uppercase tracking-wider`}>
       {children}
     </span>
   );

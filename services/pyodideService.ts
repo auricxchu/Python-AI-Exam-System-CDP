@@ -1,451 +1,182 @@
+import source from './pythonWorker.js?raw';
 
-// Check if the environment supports SharedArrayBuffer (Requires Secure Context + COOP/COEP headers)
-const supportsSAB = typeof SharedArrayBuffer !== 'undefined';
-const PYODIDE_LOCAL_INDEX_URL = new URL('pyodide/', window.location.href).toString();
-const PYODIDE_CDN_INDEX_URL = "https://cdn.jsdelivr.net/pyodide/v0.25.0/full/";
-const PYODIDE_SCRIPT_CANDIDATES = [
-  new URL('pyodide.js', PYODIDE_LOCAL_INDEX_URL).toString(),
-  new URL('pyodide.js', PYODIDE_CDN_INDEX_URL).toString()
-];
+export type RunEnd = 'finished' | 'stopped' | 'timeout' | 'too-much-output' | 'crashed';
 
-// Worker Code as a string
-const workerCode = `
-const FALLBACK_PYODIDE_INDEX_URL = ${JSON.stringify(PYODIDE_CDN_INDEX_URL)};
-
-let pyodide = null;
-let stdinBuffer = null;
-let dataBuffer = null;
-let sessionGlobals = new Map();
-let currentSessionId = null;
-let activeIndexURL = FALLBACK_PYODIDE_INDEX_URL;
-
-const getIndexUrlCandidates = (preferredIndexURL) => {
-  const candidates = [preferredIndexURL, FALLBACK_PYODIDE_INDEX_URL].filter(Boolean);
-  return [...new Set(candidates)];
-};
-
-async function ensurePyodideRuntime(preferredIndexURL) {
-  let lastError = null;
-  for (const candidate of getIndexUrlCandidates(preferredIndexURL)) {
-    try {
-      importScripts(new URL('pyodide.js', candidate).toString());
-      activeIndexURL = candidate;
-      return;
-    } catch (error) {
-      lastError = error;
-    }
-  }
-
-  throw lastError || new Error('Failed to load Pyodide runtime');
+export interface PythonRun {
+  done: Promise<RunEnd>;
+  sendInput(text: string): void;
+  stop(): void;
 }
 
-async function init(sab, dataSab, indexURL) {
-  stdinBuffer = new Int32Array(sab);
-  dataBuffer = new Uint8Array(dataSab);
-
-  await ensurePyodideRuntime(indexURL);
-  let lastError = null;
-  for (const candidate of getIndexUrlCandidates(activeIndexURL)) {
-    try {
-      pyodide = await loadPyodide({ indexURL: candidate });
-      activeIndexURL = candidate;
-      break;
-    } catch (error) {
-      lastError = error;
-    }
-  }
-
-  if (!pyodide) {
-    throw lastError || new Error('Failed to initialize Pyodide');
-  }
-  
-  const stdoutDecoder = new TextDecoder();
-  const stderrDecoder = new TextDecoder();
-  const postOutput = (text) => {
-    if (text) postMessage({ type: 'output', text, sessionId: currentSessionId });
-  };
-
-  // Pyodide 0.25 write handlers receive UTF-8 bytes and must return bytes written.
-  pyodide.setStdout({ write: (buffer) => {
-    postOutput(stdoutDecoder.decode(buffer, { stream: true }));
-    return buffer.length;
-  }});
-  pyodide.setStderr({ write: (buffer) => {
-    const text = stderrDecoder.decode(buffer, { stream: true });
-    postOutput(text ? "Error: " + text : "");
-    return buffer.length;
-  }});
-
-  // Setup blocking input mechanism using Atomics
-  pyodide.setStdin({
-    stdin: () => {
-      postMessage({ type: 'input_request', sessionId: currentSessionId });
-      Atomics.wait(stdinBuffer, 0, 0);
-      Atomics.store(stdinBuffer, 0, 0);
-      const sizeArr = new Int32Array(dataBuffer.buffer, 0, 1);
-      const len = sizeArr[0];
-      const textBytes = dataBuffer.slice(4, 4 + len);
-      return new TextDecoder().decode(textBytes);
-    }
-  });
-}
-
-const ensureSessionGlobals = (sessionId) => {
-  if (!sessionId) return null;
-  if (sessionGlobals.has(sessionId)) return sessionGlobals.get(sessionId);
-  const dictFactory = pyodide.globals.get('dict');
-  const globals = dictFactory();
-  globals.set('__builtins__', pyodide.globals.get('__builtins__'));
-  sessionGlobals.set(sessionId, globals);
-  return globals;
+const messages = {
+  stopped: '程序已停止。',
+  timeout: '程序运行超过 60 秒，已停止。请检查循环能不能结束。',
+  'too-much-output': '输出太多，已停止。请检查循环能不能结束。',
+  crashed: '运行环境出错，已自动重置，请再运行一次。'
 };
 
-self.onmessage = async (e) => {
-  const { type, code, sab, dataSab, sessionId, indexURL } = e.data;
-  
-  if (type === 'init') {
-    try {
-        await init(sab, dataSab, indexURL);
-        postMessage({ type: 'ready' });
-    } catch (e) {
-        postMessage({ type: 'output', text: "Init Error: " + e.message });
-    }
-  }
-  
-  if (type === 'run') {
-    try {
-      currentSessionId = sessionId || null;
-      await pyodide.loadPackagesFromImports(code);
-      const globals = ensureSessionGlobals(sessionId);
-      const result = globals
-        ? await pyodide.runPythonAsync(code, { globals })
-        : await pyodide.runPythonAsync(code);
-      postMessage({ type: 'success', result, sessionId: currentSessionId });
-    } catch (err) {
-      const errText = err.toString();
-      if (errText.includes('Errno 29')) {
-        postMessage({ type: 'io_error', text: errText, sessionId: currentSessionId });
-        return;
-      }
-      postMessage({ type: 'output', text: "\\n" + errText, sessionId: currentSessionId });
-      postMessage({ type: 'success', result: "", sessionId: currentSessionId });
-    }
-  }
-};
-`;
-
-// --- Worker Mode State ---
 let worker: Worker | null = null;
-let sab: SharedArrayBuffer | null = null;
-let dataSab: SharedArrayBuffer | null = null;
-let workerReadyPromise: Promise<void> | null = null;
-let workerOutputCallback: ((text: string) => void) | null = null;
-let workerInputResolver: (() => void) | null = null;
-const DEFAULT_SESSION_KEY = '__default__';
-const workerOutputCallbacks = new Map<string, (text: string) => void>();
-const workerInputResolvers = new Map<string, () => void>();
-let workerRunResolver: ((result: string) => void) | null = null;
-let workerRunSessionKey: string | null = null;
-let runTokenCounter = 0;
-const activeRunTokens = new Map<string, number>();
+let ready: Promise<void> | null = null;
+let rejectInit: ((reason: Error) => void) | null = null;
+let finishActive: ((reason: RunEnd) => void) | null = null;
+let latest: PythonRun | null = null;
+let nextId = 0;
 
-// --- Main Thread Mode State ---
-let mainPyodide: any = null;
-let mainReadyPromise: Promise<void> | null = null;
-const mainSessionGlobals = new Map<string, any>();
-
-let scriptLoadPromise: Promise<void> | null = null;
-
-const loadScript = (src: string) =>
-  new Promise<void>((resolve, reject) => {
-    const script = document.createElement('script');
-    script.src = src;
-    script.async = true;
-    script.onload = () => resolve();
-    script.onerror = () => {
-      script.remove();
-      reject(new Error(`Failed to load script: ${src}`));
-    };
-    document.head.appendChild(script);
-  });
-
-const feedInputBuffer = (text: string) => {
-  if (!sab || !dataSab) return;
-  const encoder = new TextEncoder();
-  const bytes = encoder.encode(text);
-  const int32View = new Int32Array(dataSab);
-  const uint8View = new Uint8Array(dataSab);
-  int32View[0] = bytes.length;
-  uint8View.set(bytes, 4);
-  const signalView = new Int32Array(sab);
-  Atomics.store(signalView, 0, 1);
-  Atomics.notify(signalView, 0);
-};
-
-const releaseStdinWait = () => {
-  if (!sab || !dataSab) return;
-  const int32View = new Int32Array(dataSab);
-  int32View[0] = 0;
-  const signalView = new Int32Array(sab);
-  Atomics.store(signalView, 0, 1);
-  Atomics.notify(signalView, 0);
-};
-
-export const resetPyodideWorker = () => {
-  if (worker) {
-    worker.terminate();
-  }
+function reset(error: Error, restart: boolean) {
+  worker?.terminate();
   worker = null;
-  sab = null;
-  dataSab = null;
-  workerReadyPromise = null;
-  workerOutputCallback = null;
-  workerInputResolver = null;
-  workerOutputCallbacks.clear();
-  workerInputResolvers.clear();
-  workerRunResolver = null;
-  workerRunSessionKey = null;
-  activeRunTokens.clear();
-};
+  ready = null;
+  rejectInit?.(error);
+  rejectInit = null;
+  finishActive?.(restart ? 'crashed' : 'stopped');
+  if (restart) void initPyodide().catch(() => {});
+}
 
-export const resetPyodideRuntime = () => {
-  resetPyodideWorker();
-  mainPyodide = null;
-  mainReadyPromise = null;
-  mainSessionGlobals.clear();
-};
+export function disposePyodide(): void {
+  latest?.stop();
+  reset(new Error('Python worker disposed'), false);
+}
 
-export const abortPyodideRun = (sessionId?: string) => {
-  const sessionKey = sessionId || DEFAULT_SESSION_KEY;
-  if (workerRunResolver && (!workerRunSessionKey || workerRunSessionKey === sessionKey)) {
-    const done = workerRunResolver;
-    workerRunResolver = null;
-    workerRunSessionKey = null;
-    activeRunTokens.delete(sessionKey);
-    workerInputResolvers.delete(sessionKey);
-    releaseStdinWait();
-    done("");
+export function initPyodide(): Promise<void> {
+  if (ready) return ready;
+  if (typeof SharedArrayBuffer === 'undefined') {
+    return Promise.reject(new Error('SharedArrayBuffer is unavailable'));
   }
-};
 
-const ensurePyodideScriptLoaded = async () => {
-  // @ts-ignore
-  if (typeof loadPyodide !== 'undefined') return;
-  if (scriptLoadPromise) return scriptLoadPromise;
-
-  scriptLoadPromise = (async () => {
-    let lastError: unknown = null;
-    for (const src of [...new Set(PYODIDE_SCRIPT_CANDIDATES)]) {
-      try {
-        await loadScript(src);
-        return;
-      } catch (error) {
-        lastError = error;
-      }
-    }
-
-    throw lastError || new Error("Failed to load Pyodide script");
-  })();
-
-  return scriptLoadPromise;
-};
-
-const getMainSessionGlobals = (sessionId?: string) => {
-  if (!sessionId || !mainPyodide) return null;
-  if (mainSessionGlobals.has(sessionId)) return mainSessionGlobals.get(sessionId);
-  const dictFactory = mainPyodide.globals.get('dict');
-  const globals = dictFactory();
-  globals.set('__builtins__', mainPyodide.globals.get('__builtins__'));
-  mainSessionGlobals.set(sessionId, globals);
-  return globals;
-};
-
-// Initialize Pyodide (Auto-selects mode)
-export const initPyodide = async () => {
-  if (supportsSAB) {
-    return initWorkerMode();
-  } else {
-    console.warn("SharedArrayBuffer not supported. Falling back to Main Thread mode (using window.prompt for input).");
-    return initMainThreadMode();
-  }
-};
-
-// Mode 1: Worker Initialization
-const initWorkerMode = async () => {
-  if (worker) return workerReadyPromise;
-
-  const blob = new Blob([workerCode], { type: 'application/javascript' });
-  worker = new Worker(URL.createObjectURL(blob));
-
-  sab = new SharedArrayBuffer(4); 
-  dataSab = new SharedArrayBuffer(1024 * 64);
-
-  workerReadyPromise = new Promise((resolve) => {
-    if (!worker) return;
-    worker.onmessage = (e) => {
-      const { type, text, result, sessionId } = e.data;
-      const sessionKey = sessionId || DEFAULT_SESSION_KEY;
-      if (type === 'ready') resolve();
-      else if (type === 'output') {
-        const cb = workerOutputCallbacks.get(sessionKey);
-        if (cb) cb(text);
-        else if (sessionKey === DEFAULT_SESSION_KEY && workerOutputCallback) workerOutputCallback(text);
-      } else if (type === 'input_request') {
-        const token = activeRunTokens.get(sessionKey);
-        if (!token) {
-          feedInputBuffer("");
-          return;
-        }
-        const resolver = workerInputResolvers.get(sessionKey);
-        if (resolver) resolver();
-        else if (sessionKey === DEFAULT_SESSION_KEY && workerInputResolver) workerInputResolver();
-        else feedInputBuffer("");
-      } else if (type === 'io_error') {
-        if (workerRunResolver && (!workerRunSessionKey || workerRunSessionKey === sessionKey)) {
-          const done = workerRunResolver;
-          workerRunResolver = null;
-          workerRunSessionKey = null;
-          activeRunTokens.delete(sessionKey);
-          workerInputResolvers.delete(sessionKey);
-          done("");
-        }
-        resetPyodideWorker();
-      } else if (type === 'success') {
-        if (workerRunResolver && (!workerRunSessionKey || workerRunSessionKey === sessionKey)) {
-          const done = workerRunResolver;
-          workerRunResolver = null;
-          workerRunSessionKey = null;
-          activeRunTokens.delete(sessionKey);
-          workerInputResolvers.delete(sessionKey);
-          done(result || "");
-        }
-      }
-    };
-    worker.postMessage({ type: 'init', sab, dataSab, indexURL: PYODIDE_LOCAL_INDEX_URL });
-  });
-
-  return workerReadyPromise;
-};
-
-// Mode 2: Main Thread Initialization
-const initMainThreadMode = async () => {
-  if (mainPyodide) return;
-  if (mainReadyPromise) return mainReadyPromise;
-
-  mainReadyPromise = (async () => {
-    // Load Pyodide script on demand to avoid blocking initial page load
-    await ensurePyodideScriptLoaded();
-    // @ts-ignore
-    if (typeof loadPyodide === 'undefined') {
-      throw new Error("Pyodide script is not available after loading");
-    }
-    // @ts-ignore
-    mainPyodide = await loadPyodide({ indexURL: PYODIDE_LOCAL_INDEX_URL });
-    console.log("Main Thread Pyodide Ready");
-  })().catch(async (error) => {
-    console.warn("Local Pyodide assets unavailable, falling back to CDN.", error);
-    scriptLoadPromise = null;
-    await ensurePyodideScriptLoaded();
-    // @ts-ignore
-    mainPyodide = await loadPyodide({ indexURL: PYODIDE_CDN_INDEX_URL });
-  });
-
-  return mainReadyPromise;
-};
-
-export const runPythonCodeLocal = async (
-  code: string, 
-  onOutput: (text: string) => void,
-  onInputRequest?: () => Promise<string>,
-  sessionId?: string
-): Promise<string> => {
-  await initPyodide();
-
-  if (supportsSAB) {
-    // --- Run in Worker (Advanced Input UI) ---
-    if (!worker) throw new Error("Worker failed to init");
-    const sessionKey = sessionId || DEFAULT_SESSION_KEY;
-    const runToken = ++runTokenCounter;
-    activeRunTokens.set(sessionKey, runToken);
-    workerOutputCallback = onOutput;
-    workerOutputCallbacks.set(sessionKey, onOutput);
-    
-    // Setup input handler bridging UI -> SharedBuffer -> Worker
-    workerInputResolver = async () => {
-      const activeToken = activeRunTokens.get(sessionKey);
-      if (!activeToken || activeToken !== runToken) {
-        feedInputBuffer("");
-        return;
-      }
-      if (onInputRequest && sab && dataSab) {
-          let attempts = 0;
-          while (true) {
-            const userInput = await onInputRequest();
-            if (userInput !== "" || attempts >= 1) {
-              feedInputBuffer(userInput || "");
-              break;
-            }
-            attempts += 1;
-          }
-      } else {
-          feedInputBuffer("");
-      }
-    };
-    workerInputResolvers.set(sessionKey, workerInputResolver);
-
-    return new Promise((resolve) => {
-      if (workerRunResolver) {
-        console.warn("Pyodide worker is already running a task; queuing is not supported.");
-        activeRunTokens.delete(sessionKey);
-        resolve("");
-        return;
-      }
-      workerRunResolver = (result) => {
-        resolve(result || "");
-      };
-      workerRunSessionKey = sessionKey;
-      worker!.postMessage({ type: 'run', code, sessionId: sessionKey });
-    });
-
-  } else {
-    // --- Run in Main Thread (Fallback / Simple Input) ---
-    if (!mainPyodide) throw new Error("Main thread Pyodide failed to init");
-
-    const stdoutDecoder = new TextDecoder();
-    const stderrDecoder = new TextDecoder();
-
-    // Configure streams for this run
-    mainPyodide.setStdout({ write: (buffer: Uint8Array) => {
-      const text = stdoutDecoder.decode(buffer, { stream: true });
-      if (text) onOutput(text);
-      return buffer.length;
-    }});
-    mainPyodide.setStderr({ write: (buffer: Uint8Array) => {
-      const text = stderrDecoder.decode(buffer, { stream: true });
-      if (text) onOutput("Error: " + text);
-      return buffer.length;
-    }});
-    
-    // Fallback: Use window.prompt because main thread cannot block asynchronously without prompt()
-    mainPyodide.setStdin({
-      stdin: () => {
-        const val = prompt("程序请求输入 (Input):");
-        // Print the input to console so user sees what they typed in the log
-        onOutput(val + "\n");
-        return val || "";
-      }
-    });
-
+  try {
+    const url = URL.createObjectURL(new Blob([source], { type: 'application/javascript' }));
     try {
-      await mainPyodide.loadPackagesFromImports(code);
-      const globals = getMainSessionGlobals(sessionId);
-      const result = globals
-        ? await mainPyodide.runPythonAsync(code, { globals })
-        : await mainPyodide.runPythonAsync(code);
-      return result || "";
-    } catch (err: any) {
-      onOutput("\n" + err.toString());
-      return "";
+      worker = new Worker(url);
+    } finally {
+      URL.revokeObjectURL(url);
     }
+    const instance = worker;
+    ready = new Promise<void>((resolve, reject) => {
+      rejectInit = reject;
+      instance.onmessage = ({ data }) => {
+        if (worker !== instance) return;
+        if (data.type === 'ready') {
+          rejectInit = null;
+          resolve();
+        } else if (data.type === 'crashed') {
+          reset(new Error(data.message), false);
+        }
+      };
+      instance.onerror = instance.onmessageerror = () => {
+        if (worker === instance) reset(new Error('Python worker failed'), !rejectInit);
+      };
+    });
+    const indexURL = new URL('pyodide/', window.location.href).href;
+    instance.postMessage({ type: 'init', indexURL });
+    return ready;
+  } catch (error) {
+    const failed = ready ?? Promise.reject(error);
+    reset(error as Error, false);
+    return failed;
   }
-};
+}
+
+export function startPythonRun(code: string, on: {
+  output(text: string): void;
+  inputRequest(): void;
+}): PythonRun {
+  const previous = latest;
+  previous?.stop();
+  const id = ++nextId;
+  const interrupt = new Uint8Array(new SharedArrayBuffer(1));
+  // State is zero while waiting, the byte count including LF, or -1 for stop.
+  const state = new Int32Array(new SharedArrayBuffer(4));
+  const input = new Uint8Array(new SharedArrayBuffer(4 * 32768 + 1));
+  let waiting = false;
+  let remaining = 60000;
+  let started = 0;
+  let timer: number;
+  let atLineStart = true;
+  let initializing = false;
+  let ending: RunEnd | undefined;
+  let ended = false;
+  let resolveDone: (reason: RunEnd) => void;
+  const done = new Promise<RunEnd>(resolve => { resolveDone = resolve; });
+
+  function finish(reason: RunEnd) {
+    if (ended) return;
+    ended = true;
+    window.clearTimeout(timer);
+    if (latest === handle) latest = null;
+    if (finishActive === finish) {
+      finishActive = null;
+      if (worker) worker.onmessage = null;
+    }
+    const result = ending ?? reason;
+    if (result !== 'finished') on.output((atLineStart ? '' : '\n') + messages[result] + '\n');
+    resolveDone(result);
+  }
+
+  function stop(reason: RunEnd) {
+    if (ending || ended) return;
+    ending = reason;
+    if (initializing) return finish(reason);
+    if (finishActive !== finish) return;
+    window.clearTimeout(timer);
+    if (reason !== 'too-much-output') Atomics.store(interrupt, 0, 2);
+    Atomics.store(state, 0, -1);
+    Atomics.notify(state, 0);
+    timer = window.setTimeout(() => {
+      if (finishActive === finish) reset(new Error('Interrupt timed out'), true);
+    }, 1000);
+  }
+
+  function resume() {
+    waiting = false;
+    started = performance.now();
+    timer = window.setTimeout(() => stop('timeout'), remaining);
+  }
+
+  function sendInput(text: string) {
+    if (!waiting || ending || ended) return;
+    // Browsers refuse to encode straight into shared memory, so it takes a detour.
+    const bytes = new Uint8Array(input.length - 1);
+    const { written } = new TextEncoder().encodeInto(text, bytes);
+    input.set(bytes.subarray(0, written));
+    input[written] = 10;
+    resume();
+    Atomics.store(state, 0, written + 1);
+    Atomics.notify(state, 0);
+  }
+
+  async function begin() {
+    if (previous) await previous.done;
+    if (ending) return finish(ending);
+    initializing = true;
+    await initPyodide();
+    initializing = false;
+    if (ended) return;
+    const instance = worker;
+    if (!instance) return finish('crashed');
+    finishActive = finish;
+    instance.onmessage = ({ data }) => {
+      if (worker !== instance || data.id !== id || ended) return;
+      if (data.type === 'done') finish('finished');
+      else if (data.type === 'crashed') reset(new Error(data.message), true);
+      else if (ending) return;
+      else if (data.type === 'limit') stop('too-much-output');
+      else if (data.type === 'output') {
+        atLineStart = data.text.endsWith('\n');
+        on.output(data.text);
+      } else if (data.type === 'input') {
+        window.clearTimeout(timer);
+        remaining -= performance.now() - started;
+        if (remaining <= 0) return stop('timeout');
+        waiting = true;
+        on.inputRequest();
+      }
+    };
+    resume();
+    instance.postMessage({ type: 'run', id, code, interrupt, state, input });
+  }
+
+  const handle = { done, sendInput, stop: () => stop('stopped') };
+  latest = handle;
+  void begin().catch(() => finish('crashed'));
+  return handle;
+}

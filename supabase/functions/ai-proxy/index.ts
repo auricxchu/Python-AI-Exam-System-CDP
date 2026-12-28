@@ -1,4 +1,4 @@
-import { AI_PROVIDERS, AiProvider, normalizeSettingsRows, pingProvider, requestJsonText } from "../_shared/ai.ts";
+import { AI_PROVIDERS, AiProvider, CloudJsonSchemaKind, normalizeSettingsRows, pingProvider, requestJsonText } from "../_shared/ai.ts";
 import { corsHeaders, createServiceClient, json } from "../_shared/admin.ts";
 
 Deno.serve(async (request) => {
@@ -10,7 +10,7 @@ Deno.serve(async (request) => {
   const operation = body?.operation as "ping" | "chat_json" | undefined;
   const provider = body?.provider as AiProvider | undefined;
   const payload = body?.payload as {
-    schemaKind?: "question_generation" | "reference_answer" | "grading";
+    schemaKind?: CloudJsonSchemaKind;
     systemPrompt?: string;
     userPrompt?: string;
     temperature?: number;

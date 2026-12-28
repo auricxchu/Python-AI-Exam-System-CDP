@@ -1,6 +1,7 @@
 
 import React, { useEffect, useMemo, useState } from 'react';
 import { X } from 'lucide-react';
+import { crossOriginFor } from '../hooks/useQuestionImage';
 
 interface ImageModalProps {
   src: string;
@@ -60,6 +61,7 @@ const ImageModal: React.FC<ImageModalProps> = ({ src, isOpen, onClose, alt }) =>
       
       <img 
         src={src} 
+        crossOrigin={crossOriginFor(src)}
         alt={alt || "Full view"} 
         className="max-w-[95vw] max-h-[95vh] object-contain rounded-lg shadow-2xl animate-in zoom-in-95 duration-300 cursor-default select-none bg-slate-900 transition-transform"
         style={imgStyle}

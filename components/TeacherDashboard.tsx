@@ -1,27 +1,29 @@
 ﻿
-import React, { useState, useRef, useEffect, useMemo } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { 
   Settings, Save, Plus, Trash2, Pencil, LogOut, Check, CheckCircle, AlertTriangle,
-  Database, Filter, ChevronRight, ChevronDown, ArrowUp, ArrowDown, Cloud, CloudUpload, RefreshCw, Loader2, Key,
-  FileText, Clock, Image as ImageIcon, Upload, X, ZoomIn, AlertCircle, ExternalLink, Sun, Moon, Wand2
+  Filter, ChevronRight, ChevronDown, ArrowUp, ArrowDown, Cloud, CloudUpload, RefreshCw, Loader2, Key,
+  FileText, Clock, Image as ImageIcon, Upload, X, ExternalLink, Sun, Moon, Wand2
 } from 'lucide-react';
 import { ExamConfig, Question, Difficulty, ExamAssemblyMode, SkillRubric } from '../types';
 import ReportManager from './ReportManager';
-import { AiProvider, AiProviderSettings, generateQuestion, testProviderConnectionWithSettings, inferRubricForQuestion } from '../services/aiService';
+import { describeAdminError, isConfigConflict, saveExamConfig } from '../services/adminDataService';
+import { AiProvider, AiProviderSettings, generateQuestion, inferRubricForQuestion, withUniqueSkillIds } from '../services/aiService';
 import { DEFAULT_TEACHER_PASSWORD, hasCustomAdminPassword, hashAdminPassword, verifyAdminPassword } from '../services/adminAuthService';
 import { Button, Input, Badge, ToolbarButton } from './ui';
 import Modal from './Modal';
 import ImageModal from './ImageModal';
-import CachedImage from './CachedImage';
-import { storageService } from '../services/storageService';
+import QuestionImage from './QuestionImage';
 import { cloudService } from '../services/cloudService';
-import { useResolvedImageUrl } from '../hooks/useResolvedImageUrl';
+import { crossOriginFor, useQuestionImage } from '../hooks/useQuestionImage';
 import { teacherSessionService } from '../services/teacherSessionService';
-import { calculateManualPaperTotal, calculateRandomPaperTotal, getDefaultQuestionPoints } from '../services/examConfigService';
+import { calculateManualPaperTotal, calculateRandomPaperTotal, describePaperProblem, getDefaultQuestionPoints } from '../services/examConfigService';
 
 interface TeacherDashboardProps {
+  /** What is saved in the cloud right now. */
   config: ExamConfig;
   onUpdateConfig: (cfg: ExamConfig) => void;
+  onReloadConfig: () => Promise<ExamConfig | null>;
   onExit: () => void;
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
@@ -29,7 +31,7 @@ interface TeacherDashboardProps {
   apiSettings: AiProviderSettings;
   providerStatus: Record<AiProvider, 'idle' | 'checking' | 'ok' | 'fail'>;
   isCheckingProviders: boolean;
-  onSaveApiSettings: (settings: AiProviderSettings) => Promise<{ success: boolean; error?: string }>;
+  onSaveApiSettings: (changes: Partial<AiProviderSettings>) => Promise<void>;
   onCheckProviders: () => void;
 }
 
@@ -41,9 +43,25 @@ const providerDocs: Record<AiProvider, string> = {
   gemini: 'https://aistudio.google.com/app/apikey'
 };
 
+const MIN_PASSWORD_LENGTH = 12;
+
+type QuestionForm = Partial<Question>;
+
+const blankQuestion = (): QuestionForm => ({
+  id: `q_${crypto.randomUUID()}`, title: "", difficulty: "简单", description: "", template: "def solution():\n    pass", imageUrl: "", rubric: []
+});
+
+/** Everything a teacher can edit, in a fixed order: the database returns the fields of a question in its own. */
+const questionContent = ({ title, description, difficulty, template, imageUrl, rubric }: Question): string =>
+  JSON.stringify([
+    title, description, difficulty, template, imageUrl || "",
+    (rubric ?? []).map((skill) => [skill.skillId, skill.description, skill.score])
+  ]);
+
 const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   config,
   onUpdateConfig,
+  onReloadConfig,
   onExit,
   theme,
   onToggleTheme,
@@ -60,28 +78,28 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const [mainTab, setMainTab] = useState<'questions' | 'reports'>('questions');
   const [filterDiff, setFilterDiff] = useState<Difficulty | 'all'>('all');
   const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [isLoadingCloud, setIsLoadingCloud] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncStatusText, setSyncStatusText] = useState("");
   const [aiPrompt, setAiPrompt] = useState("");
   const [aiGenerating, setAiGenerating] = useState(false);
   const [apiSettingsOpen, setApiSettingsOpen] = useState(false);
   const [apiSettingsDraft, setApiSettingsDraft] = useState<AiProviderSettings>(apiSettings);
-  const [draftProviderStatus, setDraftProviderStatus] = useState<Record<AiProvider, 'idle' | 'checking' | 'ok' | 'fail'>>(providerStatus);
   const [passwordModalOpen, setPasswordModalOpen] = useState(false);
   const [passwordForm, setPasswordForm] = useState({ currentPassword: "", nextPassword: "", confirmPassword: "" });
   const [isSavingPassword, setIsSavingPassword] = useState(false);
   const [isSavingApiSettings, setIsSavingApiSettings] = useState(false);
-  const [isCheckingDraftProviders, setIsCheckingDraftProviders] = useState(false);
   const [mustChangePassword, setMustChangePassword] = useState(false);
   const [pendingGuideAfterApiSetup, setPendingGuideAfterApiSetup] = useState(false);
   const [usageGuideOpen, setUsageGuideOpen] = useState(false);
-    
+  const [conflictOpen, setConflictOpen] = useState(false);
+  const [isReloading, setIsReloading] = useState(false);
+
   // Edit/Add Question State
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [questionForm, setQuestionForm] = useState<Partial<Question>>({
-    title: "", difficulty: "简单", description: "", template: "def solution():\n    pass", imageUrl: "", rubric: []
-  });
+  // The question as it was when editing began, null for a new one.
+  const [editedQuestion, setEditedQuestion] = useState<Question | null>(null);
+  const editingId = editedQuestion?.id ?? null;
+  const [questionConflictOpen, setQuestionConflictOpen] = useState(false);
+  const [questionForm, setQuestionForm] = useState<QuestionForm>(blankQuestion);
   
   // New: Deferred Upload State
   const [pendingFile, setPendingFile] = useState<File | null>(null);
@@ -97,33 +115,13 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [previewImage, setPreviewImage] = useState<string | null>(null); // For ImageModal
   const [notif, setNotif] = useState<{ msg: string, type: 'success' | 'warning' } | null>(null);
-  const resolvedPreviewImage = useResolvedImageUrl(previewImage);
-  
-  // Load full config from "Cloud" on mount
+
   useEffect(() => {
-    const loadFromCloud = async () => {
-      setIsLoadingCloud(true);
-      try {
-        const cloudConfig = await cloudService.fetchExamConfig();
-        // Only update if we got valid config
-        if (cloudConfig) {
-            setLocalConfig(cloudConfig);
-            onUpdateConfig(cloudConfig);
-            setNotif({ msg: "已从云端同步最新考试配置", type: "success" });
-        } else {
-             console.log("Using local/default config as cloud was empty.");
-             // Auto-initialize cloud if empty using local config
-             await cloudService.saveExamConfig(localConfig);
-             setNotif({ msg: "云端题库初始化成功 (使用本地配置)", type: "success" });
-        }
-      } catch (e) {
-        setNotif({ msg: "云端同步失败，使用本地缓存", type: "warning" });
-      } finally {
-        setIsLoadingCloud(false);
-      }
-    };
-    loadFromCloud();
-  }, []); // Run once on mount
+    const { length } = teacherSessionService.getPassword();
+    if (hasCustomAdminPassword(config) && length < MIN_PASSWORD_LENGTH) {
+      setNotif({ msg: `管理密码只有 ${length} 位，容易被破解。建议点右上角“修改管理密码”，换成 16 位以上的`, type: "warning" });
+    }
+  }, []); // Once after the login
 
   // Cleanup blob URLs to avoid memory leaks
   useEffect(() => {
@@ -134,7 +132,7 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
   useEffect(() => {
     if (notif) {
-      const timer = setTimeout(() => setNotif(null), 3000);
+      const timer = setTimeout(() => setNotif(null), notif.type === 'success' ? 3000 : 8000);
       return () => clearTimeout(timer);
     }
   }, [notif]);
@@ -158,95 +156,101 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   }, [apiSettings]);
 
   useEffect(() => {
-    setDraftProviderStatus(providerStatus);
-  }, [providerStatus]);
-
-  useEffect(() => {
-    if (!hasCustomAdminPassword(localConfig)) {
+    if (!hasCustomAdminPassword(config)) {
       setMustChangePassword(true);
       setPasswordModalOpen(true);
     }
-  }, [localConfig]);
+  }, [config]);
 
   // Handlers
-  const handleSaveConfig = async () => {
-    // Validate Access Key
-    if (!localConfig.accessKey || localConfig.accessKey.trim() === "") {
-        setNotif({ msg: "保存失败: 必须设置考试访问密钥", type: "warning" });
-        return;
-    }
-    if (localConfig.assemblyMode === 'manual') {
-      if (localConfig.manualPaperQuestions.length === 0) {
-        setNotif({ msg: "保存失败: 自由组卷至少需要选择一道题目", type: "warning" });
-        return;
-      }
-      if (localConfig.manualPaperQuestions.some((item) => item.points <= 0)) {
-        setNotif({ msg: "保存失败: 自由组卷中的题目分值必须大于 0", type: "warning" });
-        return;
-      }
-    }
 
+  /** Saves to the cloud first. Nothing on this page is shown as saved before the server has it. */
+  const persist = async (next: ExamConfig, busyText: string): Promise<ExamConfig | null> => {
     setIsSyncing(true);
-    setSyncStatusText("正在保存规则...");
-    // Save to local
-    storageService.saveConfig(localConfig);
-    onUpdateConfig(localConfig);
-    
-    // Save to cloud
-    const result = await cloudService.saveExamConfig(localConfig);
-    setIsSyncing(false);
-    setSyncStatusText("");
+    setSyncStatusText(busyText);
+    try {
+      const saved = await saveExamConfig(next);
+      onUpdateConfig(saved);
+      return saved;
+    } catch (error) {
+      console.error("Saving failed:", error);
+      if (isConfigConflict(error)) setConflictOpen(true);
+      else setNotif({ msg: `没有保存成功：${describeAdminError(error)}`, type: "warning" });
+      return null;
+    } finally {
+      setIsSyncing(false);
+      setSyncStatusText("");
+    }
+  };
 
-    if (result.success) {
-        setNotif({ msg: "考试规则已保存并同步至云端", type: "success" });
-    } else {
-        setNotif({ msg: `保存本地成功，但云端同步失败: ${result.error}`, type: "warning" });
+  const handleReloadConfig = async () => {
+    setIsReloading(true);
+    try {
+      const latest = await onReloadConfig();
+      if (latest) setLocalConfig(latest);
+      setConflictOpen(false);
+      setNotif({ msg: "已载入云端最新内容", type: "success" });
+    } catch {
+      setNotif({ msg: "读不到云端数据，请检查网络后再试", type: "warning" });
+    } finally {
+      setIsReloading(false);
+    }
+  };
+
+  const handleSaveConfig = async () => {
+    if (!localConfig.accessKey?.trim()) {
+      setNotif({ msg: "没有保存：必须设置考试访问密钥", type: "warning" });
+      return;
+    }
+    const problem = describePaperProblem(localConfig);
+    if (problem) {
+      setNotif({ msg: `没有保存：${problem}`, type: "warning" });
+      return;
+    }
+    if (localConfig.assemblyMode === 'manual' && localConfig.manualPaperQuestions.some((item) => item.points <= 0)) {
+      setNotif({ msg: "没有保存：每道题的分值都要大于 0", type: "warning" });
+      return;
+    }
+
+    const saved = await persist(localConfig, "正在保存考试设置...");
+    if (!saved) return;
+    setLocalConfig(saved);
+    setNotif({ msg: "考试设置已保存到云端", type: "success" });
+  };
+
+  // Only what was changed is sent. The server keeps every other key and model as it is.
+  const apiChanges = (Object.keys(apiSettingsDraft) as AiProvider[]).filter((provider) => {
+    const { apiKey, model, clearKey } = apiSettingsDraft[provider];
+    return apiKey.trim() || clearKey || model.trim() !== apiSettings[provider].model;
+  });
+
+  const closeApiSettings = () => {
+    setApiSettingsOpen(false);
+    setApiSettingsDraft(apiSettings);
+    if (pendingGuideAfterApiSetup) {
+      setPendingGuideAfterApiSetup(false);
+      setUsageGuideOpen(true);
     }
   };
 
   const handleSaveApiSettingsInTeacher = async () => {
+    if (apiChanges.length === 0) {
+      onCheckProviders();
+      return;
+    }
     setIsSavingApiSettings(true);
     try {
-      const result = await onSaveApiSettings(apiSettingsDraft);
-      if (!result.success) {
-        setNotif({ msg: `API 设置同步失败: ${result.error || '未知错误'}`, type: "warning" });
-        return;
-      }
-      setNotif({ msg: "API 设置已保存并同步到云端", type: "success" });
-      setApiSettingsOpen(false);
-      if (pendingGuideAfterApiSetup) {
-        setPendingGuideAfterApiSetup(false);
-        setUsageGuideOpen(true);
-      }
+      await onSaveApiSettings(Object.fromEntries(apiChanges.map((provider) => [provider, apiSettingsDraft[provider]])));
+      setNotif({ msg: "AI 设置已保存，正在检测能不能用", type: "success" });
+    } catch (error) {
+      setNotif({ msg: `AI 设置没有保存成功：${describeAdminError(error)}`, type: "warning" });
     } finally {
       setIsSavingApiSettings(false);
     }
   };
 
-  const handleCheckDraftApiSettings = async () => {
-    if (isCheckingDraftProviders) return;
-    setIsCheckingDraftProviders(true);
-    const targets: AiProvider[] = ['deepseek', 'openai', 'qwen', 'moonshot', 'gemini'];
-    setDraftProviderStatus((prev) => {
-      const next = { ...prev };
-      targets.forEach((key) => {
-        next[key] = 'checking';
-      });
-      return next;
-    });
-
-    await Promise.allSettled(
-      targets.map(async (key) => {
-        const ok = await testProviderConnectionWithSettings(key, apiSettingsDraft, true);
-        setDraftProviderStatus((prev) => ({
-          ...prev,
-          [key]: ok ? 'ok' : 'fail'
-        }));
-      })
-    );
-
-    setIsCheckingDraftProviders(false);
-  };
+  const changeApiDraft = (provider: AiProvider, changes: Partial<AiProviderSettings[AiProvider]>) =>
+    setApiSettingsDraft((prev) => ({ ...prev, [provider]: { ...prev[provider], ...changes } }));
 
   const handleChangePassword = async () => {
     const currentPassword = passwordForm.currentPassword.trim();
@@ -257,12 +261,17 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       setNotif({ msg: "请完整填写密码信息", type: "warning" });
       return;
     }
-    if (!(await verifyAdminPassword(currentPassword, localConfig))) {
+    if (!(await verifyAdminPassword(currentPassword, config))) {
       setNotif({ msg: "当前管理密码错误", type: "warning" });
       return;
     }
-    if (nextPassword.length < 4) {
-      setNotif({ msg: "新密码至少需要 4 位", type: "warning" });
+    // It travels in a request header, which takes no other characters.
+    if (!/^[\x20-\x7e]+$/.test(nextPassword)) {
+      setNotif({ msg: "新密码只能用英文字母、数字、符号和空格", type: "warning" });
+      return;
+    }
+    if (nextPassword.length < MIN_PASSWORD_LENGTH) {
+      setNotif({ msg: `新密码至少要 ${MIN_PASSWORD_LENGTH} 位`, type: "warning" });
       return;
     }
     if (nextPassword !== confirmPassword) {
@@ -271,24 +280,16 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     }
 
     setIsSavingPassword(true);
-    setIsSyncing(true);
-    setSyncStatusText("正在同步管理密码...");
     try {
-      const newConfig: ExamConfig = {
-        ...localConfig,
+      const saved = await persist({
+        ...config,
         adminPasswordHash: await hashAdminPassword(nextPassword),
         adminPasswordUpdatedAt: new Date().toISOString()
-      };
+      }, "正在保存新密码...");
+      if (!saved) return;
 
-      const result = await cloudService.saveExamConfig(newConfig);
-      if (!result.success) {
-        setNotif({ msg: `密码同步失败: ${result.error}`, type: "warning" });
-        return;
-      }
-
-      setLocalConfig(newConfig);
-      onUpdateConfig(newConfig);
-      storageService.saveConfig(newConfig);
+      const { version, adminPasswordHash, adminPasswordUpdatedAt } = saved;
+      setLocalConfig((prev) => ({ ...prev, version, adminPasswordHash, adminPasswordUpdatedAt }));
       teacherSessionService.remember(nextPassword);
       setPasswordForm({ currentPassword: "", nextPassword: "", confirmPassword: "" });
       setPasswordModalOpen(false);
@@ -297,16 +298,14 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         setPendingGuideAfterApiSetup(true);
         setApiSettingsOpen(true);
       }
-      setNotif({ msg: "管理密码已更新，后续将优先使用云端验证", type: "success" });
+      setNotif({ msg: "管理密码已更新", type: "success" });
     } finally {
       setIsSavingPassword(false);
-      setIsSyncing(false);
-      setSyncStatusText("");
     }
   };
 
   const handleRuleChange = (diff: string, field: 'count' | 'points', val: string) => {
-    const num = parseInt(val) || 0;
+    const num = Math.max(0, parseInt(val) || 0);
     setLocalConfig(prev => ({
       ...prev,
       ruleSettings: {
@@ -406,63 +405,73 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     setQuestionForm(prev => ({ ...prev, imageUrl: "" }));
   };
 
-  const handleSaveQuestion = async () => {
-    if (!questionForm.title || !questionForm.description) {
-      setNotif({ msg: "请填写所有必填字段", type: "warning" });
+  const openBlankForm = () => {
+    setQuestionForm(blankQuestion());
+    setEditedQuestion(null);
+    setPendingFile(null);
+    setLocalPreviewUrl(null);
+  };
+
+  /** What would be wrong with the current paper after a change to the question bank. Null when it was already unusable. */
+  const paperProblemAfter = (next: ExamConfig): string | null =>
+    describePaperProblem(config) ? null : describePaperProblem(next);
+
+  const savedQuestion = config.questionBank.find(({ id }) => id === editingId);
+
+  const handleSaveQuestion = async (overwrite = false) => {
+    if (!questionForm.title?.trim() || !questionForm.description?.trim()) {
+      setNotif({ msg: "请填写题目名称和题目描述", type: "warning" });
+      return;
+    }
+    const rubric = questionForm.rubric ?? [];
+    const unnamed = rubric.findIndex((skill) => !skill.description.trim());
+    if (unnamed >= 0) {
+      setNotif({ msg: `第 ${unnamed + 1} 个能力点还没有写描述`, type: "warning" });
+      return;
+    }
+    const isUnchanged = savedQuestion && editedQuestion && questionContent(savedQuestion) === questionContent(editedQuestion);
+    if (editedQuestion && !isUnchanged && !overwrite) {
+      setQuestionConflictOpen(true);
       return;
     }
 
-    setIsSyncing(true);
-    
-    // 2. Handle Upload Phase (if pending file exists)
-    let finalImageUrl = questionForm.imageUrl;
+    let imageUrl = questionForm.imageUrl;
     if (pendingFile) {
-        setSyncStatusText("正在上传图片...");
-        const uploadResult = await cloudService.uploadImage(pendingFile);
-        if (uploadResult.success && uploadResult.url) {
-            finalImageUrl = uploadResult.url;
-        } else {
-            setIsSyncing(false);
-            setSyncStatusText("");
-            setNotif({ msg: `图片上传失败: ${uploadResult.error}`, type: "warning" });
-            return; // Stop saving if upload fails
-        }
-    }
-
-    setSyncStatusText("正在同步数据...");
-
-    const newQuestion = { 
-      ...questionForm, 
-      imageUrl: finalImageUrl,
-      id: editingId || `q_${Date.now()}` 
-    } as Question;
-
-    // Optimistic UI Update (Locally)
-    const updatedQuestions = editingId 
-        ? localConfig.questionBank.map(q => q.id === editingId ? newQuestion : q)
-        : [...localConfig.questionBank, newQuestion];
-
-    const newConfig = { ...localConfig, questionBank: updatedQuestions };
-    
-    setLocalConfig(newConfig);
-    onUpdateConfig(newConfig); 
-
-    // Save to Cloud
-    const result = await cloudService.saveExamConfig(newConfig);
-    setIsSyncing(false);
-    setSyncStatusText("");
-
-    if (result.success) {
-      setNotif({ msg: editingId ? "题目已更新" : "题目已添加", type: "success" });
-      // Clear form only on success
-      setEditingId(null);
-      setQuestionForm({ title: "", difficulty: "简单", description: "", template: "def solution():\n    pass", imageUrl: "" });
+      setIsSyncing(true);
+      setSyncStatusText("正在上传图片...");
+      const upload = await cloudService.uploadImage(pendingFile);
+      setIsSyncing(false);
+      setSyncStatusText("");
+      if (!upload.success || !upload.url) {
+        setNotif({ msg: `图片上传失败: ${upload.error}`, type: "warning" });
+        return;
+      }
+      // Kept in the form, so a second try does not upload the picture again.
+      imageUrl = upload.url;
+      setQuestionForm((prev) => ({ ...prev, imageUrl }));
       setPendingFile(null);
       setLocalPreviewUrl(null);
-      setActiveTab('list');
-    } else {
-      setNotif({ msg: `云端同步失败: ${result.error}`, type: "warning" });
     }
+
+    const question = { ...questionForm, imageUrl, rubric: withUniqueSkillIds(rubric) } as Question;
+    const addTo = (bank: Question[]) =>
+      bank.some(({ id }) => id === question.id)
+        ? bank.map((entry) => (entry.id === question.id ? question : entry))
+        : [...bank, question];
+
+    // Exam settings that are still being edited on the left stay out of this save.
+    const next = { ...config, questionBank: addTo(config.questionBank) };
+    const problem = paperProblemAfter(next);
+    if (problem) {
+      setNotif({ msg: `没有保存：这样改以后当前试卷就不能用了。${problem}`, type: "warning" });
+      return;
+    }
+    const saved = await persist(next, "正在保存题目...");
+    if (!saved) return;
+    setLocalConfig((prev) => ({ ...prev, version: saved.version, questionBank: saved.questionBank }));
+    setNotif({ msg: editingId ? "题目已更新" : "题目已添加", type: "success" });
+    openBlankForm();
+    setActiveTab('list');
   };
 
   const handleAiGenerate = async () => {
@@ -701,15 +710,7 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
   const startEdit = (q: Question) => {
     setQuestionForm({ ...q, rubric: q.rubric || [] });
-    setEditingId(q.id);
-    setPendingFile(null);
-    setLocalPreviewUrl(null);
-    setActiveTab('add');
-  };
-
-  const startAdd = () => {
-    setQuestionForm({title:"", difficulty:"简单", description:"", template: "def solution():\n    pass", imageUrl: "", rubric: []});
-    setEditingId(null);
+    setEditedQuestion(q);
     setPendingFile(null);
     setLocalPreviewUrl(null);
     setActiveTab('add');
@@ -717,32 +718,23 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
   const handleDelete = async () => {
     if (!deleteId) return;
-    
-    const updatedQuestions = localConfig.questionBank.filter(q => q.id !== deleteId);
-    const newConfig = {
-      ...localConfig,
-      questionBank: updatedQuestions,
-      manualPaperQuestions: localConfig.manualPaperQuestions.filter((item) => item.questionId !== deleteId)
-    };
-    
-    setLocalConfig(newConfig);
-    onUpdateConfig(newConfig);
-    
-    setDeleteId(null);
-    setNotif({ msg: "题目已删除，正在同步...", type: "success" });
-
-    // Sync FULL config to Cloud
-    setIsSyncing(true);
-    setSyncStatusText("正在同步删除操作...");
-    const result = await cloudService.saveExamConfig(newConfig);
-    setIsSyncing(false);
-    setSyncStatusText("");
-    
-    if (result.success) {
-      setNotif({ msg: "云端同步完成", type: "success" });
-    } else {
-      setNotif({ msg: `云端同步失败: ${result.error}`, type: "warning" });
+    const withoutQuestion = (from: ExamConfig): ExamConfig => ({
+      ...from,
+      questionBank: from.questionBank.filter((question) => question.id !== deleteId),
+      manualPaperQuestions: from.manualPaperQuestions.filter((item) => item.questionId !== deleteId)
+    });
+    const problem = paperProblemAfter(withoutQuestion(config));
+    if (problem) {
+      setDeleteId(null);
+      setNotif({ msg: `没有删除：少了这道题，当前试卷就不能用了。${problem}`, type: "warning" });
+      return;
     }
+    const saved = await persist(withoutQuestion(config), "正在删除题目...");
+    setDeleteId(null);
+    if (!saved) return;
+    setLocalConfig((prev) => ({ ...withoutQuestion(prev), version: saved.version }));
+    if (editingId === deleteId) openBlankForm();
+    setNotif({ msg: "题目已删除", type: "success" });
   };
 
   const filteredQuestions = localConfig.questionBank.filter(q => filterDiff === 'all' || q.difficulty === filterDiff);
@@ -766,8 +758,8 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     ? manualPaperEntries.length
     : localConfig.ruleSettings["简单"].count + localConfig.ruleSettings["中等"].count + localConfig.ruleSettings["困难"].count;
   const paperCompositionText = localConfig.assemblyMode === 'manual'
-    ? `简${manualDifficultyCounts["简单"]}/ 中${manualDifficultyCounts["中等"]}/ 困${manualDifficultyCounts["困难"]}`
-    : `简${localConfig.ruleSettings["简单"].count}/ 中${localConfig.ruleSettings["中等"].count}/ 困${localConfig.ruleSettings["困难"].count}`;
+    ? `简单 ${manualDifficultyCounts["简单"]} · 中等 ${manualDifficultyCounts["中等"]} · 困难 ${manualDifficultyCounts["困难"]}`
+    : `简单 ${localConfig.ruleSettings["简单"].count} · 中等 ${localConfig.ruleSettings["中等"].count} · 困难 ${localConfig.ruleSettings["困难"].count}`;
   const manualPaperActionButtonClass = `rounded p-2 transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
     theme === 'light'
       ? 'text-slate-500 hover:bg-slate-100 hover:text-slate-900'
@@ -786,22 +778,7 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
   // Determine what image to show in the form
   const displayImageUrl = localPreviewUrl || questionForm.imageUrl;
-  const resolvedDisplayImageUrl = useResolvedImageUrl(displayImageUrl);
-  const cacheBustToken = useMemo(() => Date.now().toString(), []);
-
-  // Helper to append timestamp to bypass cache
-  const getCacheBustedUrl = (url: string | undefined | null) => {
-    if (!url) return '';
-    if (url.startsWith('blob:') || url.startsWith('data:') || url.startsWith('appimg:')) return url; // Don't cache bust local or appimg
-    // Check if url already has params
-    const separator = url.includes('?') ? '&' : '?';
-    // Use a simpler timestamp to avoid infinite re-renders if called in render loop, 
-    // but here we want to force it once per session or reload.
-    // Ideally, this timestamp should come from the question data modification time, 
-    // but for now, Date.now() ensures fresh load on component mount.
-    return `${url}${separator}t=${cacheBustToken}`; 
-  };
-
+  const formImage = useQuestionImage(displayImageUrl);
   return (
     <div className="h-screen bg-gradient-to-br from-slate-900 via-[#0f172a] to-[#1e1b4b] p-4 sm:p-6 font-sans text-slate-200 flex flex-col overflow-hidden">
 {/* Modals */}
@@ -812,43 +789,103 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         footer={
           <>
             <Button variant="secondary" onClick={() => setDeleteId(null)}>取消</Button>
-            <Button variant="danger" onClick={handleDelete}>确认删除</Button>
+            <Button variant="danger" onClick={handleDelete} isLoading={isSyncing}>确认删除</Button>
           </>
         }
       >
         <p>确定要从云端题库中永久删除这道题目吗？</p>
+        {config.assemblyMode === 'manual' && config.manualPaperQuestions.some((item) => item.questionId === deleteId) && (
+          <p className="mt-2 text-amber-400">这道题在当前试卷里，删除后试卷会少一道题。</p>
+        )}
+      </Modal>
+
+      <Modal
+        isOpen={conflictOpen}
+        onClose={() => setConflictOpen(false)}
+        title="这次没有保存"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setConflictOpen(false)}>先不载入</Button>
+            <Button onClick={handleReloadConfig} isLoading={isReloading} data-testid="reload-config">载入最新内容</Button>
+          </>
+        }
+      >
+        <p className="leading-relaxed" data-testid="config-conflict">
+          别的电脑刚改过题库或考试设置。为了不覆盖那边的改动，这次没有保存。
+          <br />
+          载入最新内容后，左边没保存的考试设置要重新填，正在编辑的题目会保留。
+        </p>
+      </Modal>
+
+      <Modal
+        isOpen={questionConflictOpen}
+        onClose={() => setQuestionConflictOpen(false)}
+        title={savedQuestion ? '这道题刚被别人改过' : '这道题刚被别人删掉了'}
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              data-testid="take-cloud-question"
+              onClick={() => {
+                setQuestionConflictOpen(false);
+                if (savedQuestion) {
+                  startEdit(savedQuestion);
+                } else {
+                  openBlankForm();
+                  setActiveTab('list');
+                }
+              }}
+            >
+              {savedQuestion ? '改用云端的版本' : '不要了'}
+            </Button>
+            <Button
+              data-testid="keep-my-question"
+              onClick={() => {
+                setQuestionConflictOpen(false);
+                void handleSaveQuestion(true);
+              }}
+            >
+              {savedQuestion ? '用我的版本覆盖' : '重新加进题库'}
+            </Button>
+          </>
+        }
+      >
+        <p className="leading-relaxed" data-testid="question-conflict">
+          {savedQuestion
+            ? '云端的内容和你打开这道题时不一样了。保存你的版本会盖掉那边的修改。'
+            : '你编辑的时候，这道题从题库里删掉了。保存会把它重新加进题库。'}
+        </p>
       </Modal>
 
       <Modal
         isOpen={apiSettingsOpen}
-        onClose={() => setApiSettingsOpen(false)}
+        onClose={closeApiSettings}
         title="AI API 设置"
         panelClassName="w-[92vw] max-w-[600px]"
         bodyClassName="h-[46vh] overflow-y-auto custom-scrollbar"
         footer={
           <>
-            <Button variant="secondary" onClick={handleCheckDraftApiSettings} isLoading={isCheckingDraftProviders} disabled={isCheckingDraftProviders}>
-              <RefreshCw className="w-4 h-4" />
-              {isCheckingDraftProviders ? '检测中...' : '检测连通性'}
-            </Button>
-            <Button variant="secondary" onClick={() => setApiSettingsOpen(false)}>取消</Button>
-            <Button onClick={handleSaveApiSettingsInTeacher} isLoading={isSavingApiSettings} disabled={isSavingApiSettings}>
-              <Save className="w-4 h-4" />
-              保存
+            <Button variant="secondary" onClick={closeApiSettings}>关闭</Button>
+            <Button onClick={handleSaveApiSettingsInTeacher} isLoading={isSavingApiSettings || isCheckingProviders} data-testid="save-api-settings">
+              {apiChanges.length > 0 ? '保存并检测' : '检测能不能用'}
             </Button>
           </>
         }
       >
         <div className="space-y-3 pr-2">
           {(['deepseek', 'openai', 'qwen', 'moonshot', 'gemini'] as AiProvider[]).map((provider) => {
-            const status = draftProviderStatus[provider];
-            const statusLabel = status === 'ok'
-              ? '可用'
-              : status === 'fail'
-                ? '不可用'
-                : status === 'checking'
-                  ? '检测中...'
-                  : '未检测';
+            const saved = apiSettings[provider];
+            const draft = apiSettingsDraft[provider];
+            const status = providerStatus[provider];
+            const statusLabel = !saved.hasKey
+              ? '没有保存 Key'
+              : status === 'ok'
+                ? '可用'
+                : status === 'fail'
+                  ? '不可用，请检查 Key、模型名称和余额'
+                  : status === 'checking'
+                    ? '检测中...'
+                    : '未检测';
             const providerLabel = provider === 'qwen'
               ? '通义千问'
               : provider === 'deepseek'
@@ -860,40 +897,47 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                     : 'OpenAI';
 
             return (
-              <div key={`teacher-api-${provider}`} className="rounded-xl border border-slate-700/70 bg-slate-900/40 p-4">
+              <div key={`teacher-api-${provider}`} data-testid={`api-${provider}`} className="rounded-xl border border-slate-700/70 bg-slate-900/40 p-4">
                 <div className="space-y-3">
-                  <div className="flex items-start justify-between gap-4">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
-                        <span>{providerLabel}</span>
-                        <a
-                          href={providerDocs[provider]}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center text-slate-400 hover:text-slate-200 transition-colors"
-                          title={`${providerLabel} API 文档`}
-                        >
-                          <ExternalLink className="w-3.5 h-3.5" />
-                        </a>
-                      </div>
-                      <div className="text-xs text-slate-400 mt-1">{statusLabel}</div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+                      <span>{providerLabel}</span>
+                      <a
+                        href={providerDocs[provider]}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center text-slate-400 hover:text-slate-200 transition-colors"
+                        title={`${providerLabel} API 文档`}
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
                     </div>
+                    <div className="text-xs text-slate-400 mt-1" data-testid="api-status">{statusLabel}</div>
                   </div>
-                  <div className="space-y-1.5">
-                    <label className="text-xs font-medium text-slate-400">API Key</label>
+                  <div className="grid grid-cols-[2fr_1fr] gap-3">
                     <Input
+                      label="API Key"
                       type="password"
-                      value={apiSettingsDraft[provider].apiKey}
-                      onChange={(e) => setApiSettingsDraft((prev) => ({
-                        ...prev,
-                        [provider]: {
-                          ...prev[provider],
-                          apiKey: e.target.value
-                        }
-                      }))}
-                      placeholder={`输入 ${providerLabel} API Key`}
+                      autoComplete="off"
+                      value={draft.apiKey}
+                      onChange={(e) => changeApiDraft(provider, { apiKey: e.target.value, clearKey: false })}
+                      placeholder={draft.clearKey
+                        ? '保存后会删除原来的 Key'
+                        : saved.hasKey
+                          ? `已保存${saved.keyHint ? `（末四位 ${saved.keyHint}）` : ''}，不改就留空`
+                          : `输入 ${providerLabel} API Key`}
                     />
+                    <Input label="模型名称" value={draft.model} onChange={(e) => changeApiDraft(provider, { model: e.target.value })} />
                   </div>
+                  {saved.hasKey && (
+                    <button
+                      type="button"
+                      onClick={() => changeApiDraft(provider, { apiKey: '', clearKey: !draft.clearKey })}
+                      className="text-xs text-slate-400 underline hover:text-red-400"
+                    >
+                      {draft.clearKey ? '不删除了' : '删除已保存的 Key'}
+                    </button>
+                  )}
                 </div>
               </div>
             );
@@ -939,14 +983,14 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             type="password"
             value={passwordForm.currentPassword}
             onChange={(e) => setPasswordForm((prev) => ({ ...prev, currentPassword: e.target.value }))}
-            placeholder={hasCustomAdminPassword(localConfig) ? '请输入当前云端管理密码' : `当前默认密码：${DEFAULT_TEACHER_PASSWORD}`}
+            placeholder={hasCustomAdminPassword(config) ? '请输入现在的管理密码' : `当前默认密码：${DEFAULT_TEACHER_PASSWORD}`}
           />
           <Input
             label="新密码"
             type="password"
             value={passwordForm.nextPassword}
             onChange={(e) => setPasswordForm((prev) => ({ ...prev, nextPassword: e.target.value }))}
-            placeholder="请输入新管理密码"
+            placeholder={`至少 ${MIN_PASSWORD_LENGTH} 位，建议 16 位以上`}
           />
           <Input
             label="确认新密码"
@@ -956,7 +1000,7 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             placeholder="再次输入新管理密码"
           />
           <p className="text-xs text-slate-400 leading-relaxed">
-            修改成功后，教师端登录会优先使用云端密码校验，不再只依赖本地默认密码。
+            短密码很容易被破解。可以把几个不相关的词连在一起，好记又难猜。改完后，所有电脑的教师端都用新密码登录。
           </p>
         </div>
       </Modal>
@@ -969,24 +1013,27 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       >
         <div className="space-y-3 text-sm leading-relaxed text-slate-300">
           <p>1. 先在左侧基础设置中填写考试名称、考试时长和考试访问密钥。</p>
-          <p>2. 再进入 AI API 设置，填入可用的 AI Key，并先用“检测连通性”验证后再保存。</p>
+          <p>2. 再进入 AI API 设置，填入可用的 AI Key，点“保存并检测”，看到“可用”就行了。</p>
           <p>3. 右侧题库列表用于维护题目，你也可以使用 AI 指令辅助生成题干和模板。</p>
-          <p>4. 设置好组卷规则与分值后，记得点击保存规则配置同步到云端。</p>
+          <p>4. 设置好组卷规则与分值后，点左下角的“保存考试设置”，学生那边才会生效。</p>
         </div>
       </Modal>
 
       {/* Image Zoom Modal */}
       <ImageModal 
         isOpen={!!previewImage} 
-        src={getCacheBustedUrl(resolvedPreviewImage || previewImage || "")} 
+        src={previewImage ?? ''} 
         onClose={() => setPreviewImage(null)} 
       />
 
       {/* Notification Toast */}
       {notif && (
-        <div className={`fixed top-4 left-1/2 -translate-x-1/2 z-50 px-4 py-3 rounded-lg shadow-xl flex items-center gap-3 animate-in fade-in slide-in-from-top-4 ${notif.type === 'success' ? 'bg-green-600/90' : 'bg-orange-600/90'}`}>
-           <div className="bg-white/20 p-1 rounded-full">{notif.type === 'success' ? <CheckCircle className="w-4 h-4" /> : <AlertTriangle className="w-4 h-4" />}</div>
-           <span className="font-bold text-sm text-white">{notif.msg}</span>
+        // Sits in the gap between the tabs and the toolbar, so it never covers a button.
+        <div className="pointer-events-none fixed top-3 left-4 right-4 lg:left-[13.75rem] lg:right-[28.5rem] z-50 flex justify-center">
+          <div data-testid="notice" className={`px-4 py-3 rounded-lg shadow-xl flex items-center gap-3 animate-in fade-in slide-in-from-top-4 ${notif.type === 'success' ? 'bg-green-600/90' : 'bg-orange-600/90'}`}>
+             <div className="shrink-0 bg-white/20 p-1 rounded-full">{notif.type === 'success' ? <CheckCircle className="w-4 h-4" /> : <AlertTriangle className="w-4 h-4" />}</div>
+             <span className="font-bold text-sm text-white">{notif.msg}</span>
+          </div>
         </div>
       )}
 
@@ -1017,10 +1064,10 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                成绩管理
              </button>
            </div>
-           {mainTab === 'questions' && (isLoadingCloud || isSyncing) && (
+           {mainTab === 'questions' && isSyncing && (
               <div className="flex items-center gap-2 text-xs text-blue-400 bg-blue-900/20 px-3 py-1 rounded-full border border-blue-800">
                 <Loader2 className="w-3 h-3 animate-spin" />
-                {syncStatusText || (isLoadingCloud ? "正在连接云数据库..." : "正在同步...")}
+                {syncStatusText || "正在同步..."}
               </div>
            )}
          </div>
@@ -1058,18 +1105,19 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
       {mainTab === 'reports' ? (
         <div className="w-full max-w-none flex-1 min-h-0 overflow-y-auto custom-scrollbar">
-          <ReportManager theme={theme} />
+          <ReportManager theme={theme} aiProvider={aiProvider} />
         </div>
       ) : (
-        <div className="w-full max-w-none grid grid-cols-12 gap-6 flex-1 min-h-0">
-        {/* Left Panel: Settings - Scrollable */}
-        <div className="col-span-12 lg:col-span-5 flex min-h-0 flex-col gap-3 sm:gap-4 lg:gap-6 overflow-y-auto custom-scrollbar pr-2">
+        <div className="w-full max-w-none grid grid-cols-12 gap-4 xl:gap-6 flex-1 min-h-0 overflow-y-auto lg:overflow-visible">
+        {/* Left Panel: the settings scroll, the total and the save button stay in view */}
+        <div className="col-span-12 lg:col-span-5 flex lg:min-h-0 flex-col gap-3">
+         <div className="lg:flex-1 lg:min-h-0 lg:overflow-y-auto custom-scrollbar pr-2 space-y-3 xl:space-y-4" data-testid="settings-scroll">
            {/* Basic Settings */}
            <div className="bg-slate-900/80 backdrop-blur-md p-4 rounded-xl border border-slate-700/50">
               <h3 className="font-bold text-white border-b border-slate-800 pb-2 mb-3 flex items-center gap-2"><Settings className="w-4 h-4"/> 基础设置</h3>
               <div className="space-y-3">
-                <div className="grid grid-cols-[2fr_1fr_1fr] gap-3">
-                  <div>
+                <div className="grid grid-cols-2 xl:grid-cols-[2fr_1fr_1fr] gap-3">
+                  <div className="col-span-2 xl:col-span-1">
                       <label className="block text-slate-400 text-xs mb-1.5 font-medium">考试名称</label>
                       <div className="relative">
                           <input
@@ -1086,7 +1134,8 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                           <input
                               type="number"
                               className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2.5 pl-9 text-white focus:ring-2 focus:ring-blue-500/50 focus:border-blue-500 outline-none transition-all"
-                              value={localConfig.duration}
+                              min={1}
+                              value={Number.isFinite(localConfig.duration) ? localConfig.duration : ''}
                               onChange={e => setLocalConfig({...localConfig, duration: parseInt(e.target.value)})}
                           />
                           <Clock className="w-4 h-4 text-slate-500 absolute left-3 top-3" />
@@ -1129,17 +1178,39 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                         ))}
                     </div>
                 </div>
+
+                <div className="space-y-2">
+                  {([
+                    { field: 'showReferenceAnswers', label: '交卷后给学生看参考答案', hint: '关掉后，学生的成绩单里没有参考答案' },
+                    { field: 'allowRetake', label: '允许同一学号重考', hint: '关掉后，同一个考试名称下，一个学号只能交一次' }
+                  ] as const).map(({ field, label, hint }) => (
+                    <label key={field} className="flex items-center gap-3 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 cursor-pointer hover:border-slate-600">
+                      <input
+                        type="checkbox"
+                        data-testid={`switch-${field}`}
+                        className="h-4 w-4 shrink-0 accent-blue-600"
+                        // Missing means on: that is how every version before 1.6 behaved.
+                        checked={localConfig[field] !== false}
+                        onChange={(e) => setLocalConfig((prev) => ({ ...prev, [field]: e.target.checked }))}
+                      />
+                      <span className="min-w-0">
+                        <span className="block text-sm font-medium text-slate-200">{label}</span>
+                        <span className="block text-xs text-slate-400">{hint}</span>
+                      </span>
+                    </label>
+                  ))}
+                  <p className="text-xs text-slate-400">期末考试建议把两项都关掉。</p>
+                </div>
               </div>
            </div>
 
-           <div className="flex flex-col overflow-hidden bg-slate-900/80 backdrop-blur-md p-4 rounded-xl border border-slate-700/50">
+           <div className="flex flex-col bg-slate-900/80 backdrop-blur-md p-4 rounded-xl border border-slate-700/50">
              <h3 className="font-bold text-white border-b border-slate-800 pb-3 mb-4 flex items-center gap-2">
                {localConfig.assemblyMode === 'random' ? '随机抽题设置' : '自由选题设置'}
              </h3>
 
-             <div className={`${localConfig.assemblyMode === 'manual' ? 'flex-1 min-h-0 flex flex-col' : ''}`}>
              {localConfig.assemblyMode === 'random' ? (
-               <div className="overflow-hidden rounded-lg border border-slate-800 mb-4">
+               <div className="overflow-hidden rounded-lg border border-slate-800">
                  <div className="grid grid-cols-4 bg-slate-800/50 p-2 text-xs font-bold text-slate-500 text-center">
                    <div>难度</div>
                    <div>抽题数</div>
@@ -1149,14 +1220,21 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                  {["简单", "中等", "困难"].map(diff => {
                    const rule = localConfig.ruleSettings[diff];
                    const color = diff === "简单" ? "text-green-400" : diff === "中等" ? "text-yellow-400" : "text-red-400";
+                   const available = localConfig.questionBank.filter((question) => question.difficulty === diff).length;
+                   const isShort = rule.count > available;
                    return (
                      <div key={diff} className="grid grid-cols-4 p-2 items-center border-t border-slate-800 bg-slate-900">
-                       <div className={`${color} font-bold text-sm text-center`}>{diff}</div>
-                       <div className="px-2">
-                          <input type="number" className="w-full bg-slate-800 border border-slate-700 rounded p-1 text-sm text-center" value={rule.count} onChange={e => handleRuleChange(diff, 'count', e.target.value)} />
+                       <div className="text-center">
+                         <div className={`${color} font-bold text-sm`}>{diff}</div>
+                         <div className={`text-[11px] ${isShort ? 'text-red-400 font-bold' : 'text-slate-400'}`} data-testid={`available-${diff}`}>
+                           {isShort ? `只有 ${available} 道` : `共 ${available} 道`}
+                         </div>
                        </div>
                        <div className="px-2">
-                          <input type="number" className="w-full bg-slate-800 border border-slate-700 rounded p-1 text-sm text-center" value={rule.points} onChange={e => handleRuleChange(diff, 'points', e.target.value)} />
+                          <input type="number" min={0} className={`w-full bg-slate-800 border rounded p-1 text-sm text-center ${isShort ? 'border-red-500' : 'border-slate-700'}`} value={rule.count} onChange={e => handleRuleChange(diff, 'count', e.target.value)} />
+                       </div>
+                       <div className="px-2">
+                          <input type="number" min={0} className="w-full bg-slate-800 border border-slate-700 rounded p-1 text-sm text-center" value={rule.points} onChange={e => handleRuleChange(diff, 'points', e.target.value)} />
                        </div>
                        <div className="text-center text-sm font-bold text-slate-400">
                           {rule.count * rule.points}
@@ -1166,7 +1244,7 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                  })}
                </div>
              ) : (
-               <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar space-y-3 pr-1">
+               <div className="space-y-2" data-testid="manual-paper">
                  {manualPaperEntries.length === 0 ? (
                    <div className="rounded-xl border border-dashed border-slate-700 bg-slate-900/60 px-4 py-6 text-sm leading-relaxed text-slate-400">
                      右侧题库中的题目在自由选题模式下会出现“添加到试卷”按钮。先选择题目，再回到这里调整顺序和分值。
@@ -1174,8 +1252,8 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                  ) : (
                    manualPaperEntries.map((item) => (
                      <div key={item.questionId} className="rounded-lg border border-slate-700 bg-slate-800/50 px-4 py-3 transition-all hover:border-slate-600">
-                       <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0 flex-1">
+                       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+                        <div className="min-w-[13rem] flex-1">
                            <div className="flex items-center gap-2">
                              <h4 className="truncate text-sm font-bold text-white">{item.index + 1}. {item.question?.title || '题目已不存在'}</h4>
                              <Badge color={item.question?.difficulty === '简单' ? 'green' : item.question?.difficulty === '中等' ? 'yellow' : 'red'}>
@@ -1188,7 +1266,7 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                              </div>
                            )}
                          </div>
-                         <div className="flex shrink-0 items-center gap-1.5">
+                         <div className="ml-auto flex shrink-0 items-center gap-1.5">
                            <span className="text-xs font-medium text-slate-400">分值</span>
                            <input
                              type="number"
@@ -1230,36 +1308,32 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                  )}
                </div>
              )}
-             </div>
-
-             <div className={`${localConfig.assemblyMode === 'manual' ? 'mt-5' : ''} mb-6 px-1`}>
-               <div className="flex items-center justify-between text-xs text-slate-500">
-                 <span>试卷组成: {paperCompositionText}</span>
-                 <span>已选题目: {selectedQuestionCount} 题</span>
-               </div>
-               <div className="mt-3 flex items-end justify-between border-t border-slate-800 pt-3">
-                 <span className="text-sm text-slate-400">试卷总分</span>
-                 <div className="flex items-end gap-2">
-                   <span className="text-2xl font-bold text-blue-500">{totalScore}</span>
-                   <span className="pb-1 text-sm font-medium text-slate-400">分</span>
-                 </div>
-               </div>
-             </div>
-
-             <Button className={`${localConfig.assemblyMode === 'manual' ? 'mt-5' : ''} w-full`} onClick={handleSaveConfig} disabled={isSyncing}>
-                {isSyncing ? <Loader2 className="w-4 h-4 animate-spin"/> : <Save className="w-4 h-4"/>} 
-                {isSyncing ? "正在同步..." : (localConfig.assemblyMode === 'manual' ? "保存自由组卷配置" : "保存随机组卷配置")}
-             </Button>
            </div>
+         </div>
+
+         <div className="shrink-0 bg-slate-900/80 px-4 py-3 rounded-xl border border-slate-700/50 flex items-center justify-between gap-4">
+           <div className="min-w-0">
+             <div className="flex items-end gap-1.5">
+               <span className="text-sm text-slate-400">试卷总分</span>
+               <span className="text-2xl leading-none font-bold text-blue-500">{totalScore}</span>
+               <span className="text-sm text-slate-400">分</span>
+             </div>
+             <div className="mt-1 truncate text-xs text-slate-400">共 {selectedQuestionCount} 题（{paperCompositionText}）</div>
+           </div>
+           <Button className="shrink-0" onClick={handleSaveConfig} disabled={isSyncing} data-testid="save-config">
+             {isSyncing ? <Loader2 className="w-4 h-4 animate-spin"/> : <Save className="w-4 h-4"/>}
+             保存考试设置
+           </Button>
+         </div>
         </div>
 
         {/* Right Panel: Content - Fills Height */}
-        <div className="col-span-12 lg:col-span-7 bg-slate-900/80 rounded-xl border border-slate-700/50 flex flex-col h-full overflow-hidden">
+        <div className="col-span-12 lg:col-span-7 bg-slate-900/80 rounded-xl border border-slate-700/50 flex flex-col h-[80vh] lg:h-full min-h-0 overflow-hidden">
            <div className="flex border-b border-slate-700/50 bg-slate-800/30 shrink-0">
               {[{ id: 'list', label: '云端题库列表' }, { id: 'add', label: editingId ? '编辑题目' : '添加题目' }].map(tab => (
                 <button 
                   key={tab.id}
-                  onClick={() => { if(tab.id === 'add') startAdd(); else setActiveTab('list'); }}
+                  onClick={() => setActiveTab(tab.id as 'list' | 'add')}
                   className={`flex-1 py-4 text-sm font-bold transition-colors ${activeTab === tab.id ? 'bg-slate-800/50 text-white border-t-2 border-t-blue-500' : 'text-slate-500 hover:text-white hover:bg-slate-800/30'}`}
                 >
                   {tab.label}
@@ -1267,7 +1341,7 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               ))}
            </div>
 
-           <div className="flex-1 overflow-hidden p-6 relative">
+           <div className="flex-1 min-h-0 overflow-hidden p-4 xl:p-6 relative">
               {/* Question List Tab */}
               {activeTab === 'list' && (
                 <div className="flex flex-col h-full">
@@ -1286,16 +1360,10 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                     </div>
                     <div className="flex items-center gap-2 text-xs text-slate-500">
                        <Cloud className="w-3 h-3" />
-                       已同步 {localConfig.questionBank.length} 道题目
+                       云端共 {localConfig.questionBank.length} 道题目
                     </div>
                   </div>
 
-                  {isLoadingCloud ? (
-                    <div className="flex-1 flex flex-col items-center justify-center text-slate-500">
-                      <Loader2 className="w-8 h-8 animate-spin mb-2 text-blue-500" />
-                      <p>正在连接云数据库...</p>
-                    </div>
-                  ) : (
                     <div className="flex-1 overflow-y-auto custom-scrollbar space-y-3 pr-2">
                       {filteredQuestions.map(q => (
                         <div key={q.id} className="bg-slate-800/50 p-4 rounded-lg border border-slate-700 hover:border-slate-600 transition-all">
@@ -1362,25 +1430,14 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                                 <span className="text-slate-500 font-bold text-xs">题目描述</span>
                                 <p className="text-slate-300 mt-1 whitespace-pre-wrap">{q.description}</p>
                                 {q.imageUrl && (
-                                    <div className="mt-2 relative group w-fit cursor-zoom-in" onClick={() => setPreviewImage(q.imageUrl!)}>
-                                        <CachedImage
-                                          src={getCacheBustedUrl(q.imageUrl)} 
-                                          alt="preview" 
-                                          className="w-64 h-auto rounded border border-slate-700 hover:opacity-80 transition-opacity bg-black/30"
-                                          // Removed referrerPolicy="no-referrer" to allow proper headers, relied on cache busting instead
-                                          onError={(e) => {
-                                            // Only replace if it's not already the placeholder to avoid infinite loops
-                                            const target = e.target as HTMLImageElement;
-                                            if (!target.src.includes('data:image/svg') && (target.src.startsWith('appimg://') || target.src.startsWith('blob:') || target.src.startsWith('data:'))) {
-                                               target.src = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyNCIgaGVpZ2h0PSIyNCIgdmlld0JveD0iMCAwIDI0IDI0IiBmaWxsPSJub25lIiBzdHJva2U9IiM2NDc0OGIiIHN0cm9rZS13aWR0aD0iMiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48Y2lyY2xlIGN4PSIxMiIgY3k9“MTIiIHI9IjEwIi8+PGxpbmUgeDE9IjEyIiB5MT0iOCIgeDI9IjEyIiB5Mj0iMTIiLz48bGluZSB4MT0iMTIiIHkxPSIxNiIgeDI9IjEyLjAxIiB5Mj0iMTYiLz48L3N2Zz4='; 
-                                               e.currentTarget.parentElement?.setAttribute('title', "图片无法加载。请确保 Supabase Storage 权限正确，且已清理浏览器缓存。");
-                                            }
-                                          }}
-                                        />
-                                        <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity bg-black/30 rounded">
-                                            <ZoomIn className="w-6 h-6 text-white drop-shadow-lg"/>
-                                        </div>
-                                    </div>
+                                  <QuestionImage
+                                    key={q.imageUrl}
+                                    url={q.imageUrl}
+                                    theme={theme}
+                                    className="mt-2"
+                                    imageClassName="w-64"
+                                    onZoom={setPreviewImage}
+                                  />
                                 )}
                               </div>
                               {q.rubric && q.rubric.length > 0 && (
@@ -1408,7 +1465,6 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                       ))}
                       {filteredQuestions.length === 0 && <div className="text-center text-slate-500 mt-10">云端题库中没有找到符合条件的题目。</div>}
                     </div>
-                  )}
                 </div>
               )}
 
@@ -1489,20 +1545,17 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                                 <div className="flex flex-col items-center gap-4 w-full h-full p-4 justify-center">
                                     <div 
                                         className="flex flex-col items-center gap-2 cursor-zoom-in relative"
-                                        onClick={(e) => { e.stopPropagation(); setPreviewImage(resolvedDisplayImageUrl || displayImageUrl); }}
+                                        onClick={(e) => { e.stopPropagation(); setPreviewImage(formImage.src ?? displayImageUrl); }}
                                     >
-                                        <CachedImage
-                                          src={getCacheBustedUrl(resolvedDisplayImageUrl || displayImageUrl)} 
-                                          alt="上传预览" 
-                                          className="w-64 h-auto object-contain rounded border border-slate-700 bg-black/40"
-                                          // Removed referrerPolicy
-                                          onError={(e) => {
-                                            const target = e.target as HTMLImageElement;
-                                            if (!target.src.includes('data:image/svg') && (target.src.startsWith('appimg://') || target.src.startsWith('blob:') || target.src.startsWith('data:'))) {
-                                               target.src = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyNCIgaGVpZ2h0PSIyNCIgdmlld0JveD0iMCAwIDI0IDI0IiBmaWxsPSJub25lIiBzdHJva2U9IiM2NDc0OGIiIHN0cm9rZS13aWR0aD0iMiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48Y2lyY2xlIGN4PSIxMiIgY3k9“MTIiIHI9IjEwIi8+PGxpbmUgeDE9IjEyIiB5MT0iOCIgeDI9IjEyIiB5Mj0iMTIiLz48bGluZSB4MT0iMTIiIHkxPSIxNiIgeDI9IjEyLjAxIiB5Mj0iMTYiLz48L3N2Zz4=';
-                                            }
-                                          }}
-                                        />
+                                        {formImage.src && (
+                                          <img
+                                            src={formImage.src}
+                                            crossOrigin={crossOriginFor(formImage.src)}
+                                            onError={formImage.onError}
+                                            alt="题目配图"
+                                            className="w-64 h-auto object-contain rounded border border-slate-700 bg-black/40"
+                                          />
+                                        )}
                                         <div className="absolute top-0 right-0">
                                             {pendingFile && <span className="flex h-3 w-3 relative">
                                               <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75"></span>
@@ -1713,8 +1766,13 @@ const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                    </div>
                    </div>
 
-                   <div className="shrink-0 pt-2">
-                     <Button className="w-full" onClick={handleSaveQuestion} disabled={isSyncing}>
+                   <div className="shrink-0 pt-2 flex gap-3">
+                     {editingId && (
+                       <Button variant="secondary" onClick={() => { openBlankForm(); setActiveTab('list'); }} disabled={isSyncing}>
+                         放弃修改
+                       </Button>
+                     )}
+                     <Button className="flex-1" onClick={() => handleSaveQuestion()} disabled={isSyncing} data-testid="save-question">
                        {isSyncing ? <Loader2 className="w-4 h-4 animate-spin" /> : (editingId ? <Save className="w-4 h-4"/> : <Plus className="w-4 h-4"/>)} 
                        {syncStatusText ? syncStatusText : (editingId ? '保存并同步' : '添加并同步')}
                      </Button>

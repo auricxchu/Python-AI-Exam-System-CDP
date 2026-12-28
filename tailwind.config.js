@@ -14,8 +14,8 @@ module.exports = {
   theme: {
     extend: {
       fontFamily: {
-        sans: ['Inter', 'sans-serif'],
-        mono: ['Fira Code', 'monospace'],
+        sans: ['Segoe UI', 'Microsoft YaHei', 'system-ui', 'sans-serif'],
+        mono: ['Consolas', 'Menlo', 'monospace'],
       },
       colors: {
         slate: {

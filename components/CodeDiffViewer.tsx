@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { DiffEditor } from '@monaco-editor/react';
 import '../services/monacoSetup';
 
@@ -17,7 +17,7 @@ const DIFF_OPTIONS = {
   scrollBeyondLastLine: false,
   scrollbar: { handleMouseWheel: false },
   fontSize: 13,
-  fontFamily: "'Fira Code', 'Consolas', monospace",
+  fontFamily: "Consolas, Menlo, monospace",
   fontLigatures: true,
   lineNumbers: 'on' as const,
   lineNumbersMinChars: 2,
@@ -33,6 +33,13 @@ const DIFF_OPTIONS = {
 };
 
 const CodeDiffViewer: React.FC<CodeDiffViewerProps> = ({ original, modified, theme, title }) => {
+  // The library removes both texts before the editor that still shows them, and Monaco then throws an error.
+  // So it keeps them, and they are removed here after the editor is gone.
+  const texts = useRef<{ dispose: () => void }[]>([]);
+  useEffect(() => () => {
+    window.setTimeout(() => texts.current.forEach((text) => text.dispose()));
+  }, []);
+
   return (
     <div
       className="rounded-xl border overflow-x-auto"
@@ -51,6 +58,12 @@ const CodeDiffViewer: React.FC<CodeDiffViewerProps> = ({ original, modified, the
           theme={theme === 'light' ? 'vs' : 'vs-dark'}
           options={DIFF_OPTIONS as any}
           height="400px"
+          keepCurrentOriginalModel
+          keepCurrentModifiedModel
+          onMount={(editor) => {
+            const model = editor.getModel();
+            texts.current = model ? [model.original, model.modified] : [];
+          }}
           loading={
             <div className="flex items-center justify-center h-[400px] bg-slate-900 text-slate-400 text-sm">
               <div className="flex items-center gap-2">

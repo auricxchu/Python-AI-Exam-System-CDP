@@ -1,11 +1,13 @@
 
 const { app, BrowserWindow, ipcMain, protocol, screen } = require('electron');
+const os = require('os');
 const path = require('path');
 const fs = require('fs');
 const fsp = require('fs/promises');
 const crypto = require('crypto');
 const { autoUpdater } = require('electron-updater');
 const imageCacheDir = path.join(app.getPath('userData'), 'image-cache');
+const draftDir = path.join(app.getPath('userData'), 'exam-drafts');
 let secureExamMode = false;
 let secureExamRefocusPending = false;
 
@@ -152,11 +154,13 @@ const quitAndInstallUpdate = (source = 'ipc') => {
   }
 };
 
-const notifyExamSecurityWarning = (reason) => {
+// `leftWindow` marks the events that count as "left the exam window" in the teacher's list.
+const notifyExamSecurityWarning = (reason, leftWindow = false) => {
   BrowserWindow.getAllWindows().forEach((window) => {
     if (!window.isDestroyed()) {
       window.webContents.send('exam-security-warning', {
         reason,
+        leftWindow,
         occurredAt: new Date().toISOString()
       });
     }
@@ -227,7 +231,6 @@ const shouldBlockExamShortcut = (input) => {
     key === 'alt' ||
     key === 'meta' ||
     key === 'f11' ||
-    key === 'f5' ||
     (key === 'r' && input.control) ||
     (key === 'tab' && input.alt) ||
     (key === 'f4' && input.alt) ||
@@ -289,9 +292,18 @@ const getImageCachePath = async (url, contentType) => {
   return { filename, filePath: path.join(imageCacheDir, filename) };
 };
 
+// Uploaded images get a new name every time, so a cached copy never goes stale.
+const findCachedImage = (url) => {
+  const hash = crypto.createHash('sha256').update(url).digest('hex');
+  const extensions = ['.png', '.jpg', '.gif', '.webp', '.svg', '.img', path.extname(new URL(url).pathname)];
+  return extensions.map((ext) => `${hash}${ext}`).find((name) => fs.existsSync(path.join(imageCacheDir, name)));
+};
+
 const downloadImageToCache = async (url) => {
   await ensureImageCacheDir();
-  const res = await fetch(url);
+  const cached = findCachedImage(url);
+  if (cached) return { filename: cached };
+  const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
   if (!res.ok) {
     throw new Error(`Failed to download image: ${res.status}`);
   }
@@ -299,10 +311,100 @@ const downloadImageToCache = async (url) => {
   const { filename, filePath } = await getImageCachePath(url, contentType);
   if (!fs.existsSync(filePath)) {
     const buffer = Buffer.from(await res.arrayBuffer());
-    await fsp.writeFile(filePath, buffer);
+    const temporary = `${filePath}.${crypto.randomUUID()}.tmp`;
+    await fsp.writeFile(temporary, buffer);
+    await fsp.rename(temporary, filePath);
   }
-  return { filename, filePath, contentType };
+  return { filename };
 };
+
+// The paper's pictures are all requested at the start of an exam, and again when a question is opened.
+const imageDownloads = new Map();
+const cacheImage = (url) => {
+  if (!imageDownloads.has(url)) {
+    imageDownloads.set(url, downloadImageToCache(url).finally(() => imageDownloads.delete(url)));
+  }
+  return imageDownloads.get(url);
+};
+
+// ── Answer drafts ──
+// Written on every change during the exam, so that a crash or a power cut costs at most a second of work.
+
+const DRAFT_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000;
+const draftQueues = new Map();
+
+const getDraftPath = (sessionId) => {
+  if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(String(sessionId))) {
+    throw new Error('Invalid session id');
+  }
+  return path.join(draftDir, `${sessionId}.json`);
+};
+
+// Virus scanners on Windows can hold a new file open for a moment.
+const renameWithRetry = async (from, to) => {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await fsp.rename(from, to);
+    } catch (error) {
+      if (attempt >= 5 || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    }
+  }
+};
+
+const writeDraft = async (filePath, json) => {
+  await fsp.mkdir(draftDir, { recursive: true });
+  const temporary = `${filePath}.tmp`;
+  const file = await fsp.open(temporary, 'w');
+  try {
+    await file.writeFile(String(json), 'utf8');
+    await file.sync();
+  } finally {
+    await file.close();
+  }
+  await renameWithRetry(temporary, filePath);
+};
+
+// Saves and removals of one exam run one after the other, otherwise an old save could win.
+const queueDraftTask = (sessionId, task) => {
+  const filePath = getDraftPath(sessionId);
+  const next = (draftQueues.get(sessionId) || Promise.resolve()).catch(() => {}).then(() => task(filePath));
+  draftQueues.set(sessionId, next);
+  return next.finally(() => {
+    if (draftQueues.get(sessionId) === next) draftQueues.delete(sessionId);
+  });
+};
+
+const listDrafts = async () => {
+  const names = await fsp.readdir(draftDir).catch(() => []);
+  const drafts = [];
+  for (const name of names.filter((entry) => entry.endsWith('.json'))) {
+    const filePath = path.join(draftDir, name);
+    try {
+      const { mtimeMs } = await fsp.stat(filePath);
+      if (Date.now() - mtimeMs > DRAFT_LIFETIME_MS) {
+        await fsp.rm(filePath, { force: true });
+      } else {
+        drafts.push(await fsp.readFile(filePath, 'utf8'));
+      }
+    } catch (error) {
+      console.error('Draft could not be read:', name, error);
+    }
+  }
+  return drafts;
+};
+
+// ── Device info for the exam record ──
+
+const VIRTUAL_ADAPTER = /vmware|virtual|vethernet|hyper-v|docker|wsl|tap|tun|vpn|bridge|loopback/i;
+
+// Real network cards first: classroom PCs often have extra adapters from virtual machines.
+const getLanIps = () =>
+  Object.entries(os.networkInterfaces())
+    .flatMap(([name, addresses]) => (addresses || []).map((address) => ({ name, ...address })))
+    .filter(({ family, internal, address }) => family === 'IPv4' && !internal && !address.startsWith('169.254.'))
+    .sort((a, b) => Number(VIRTUAL_ADAPTER.test(a.name)) - Number(VIRTUAL_ADAPTER.test(b.name)))
+    .map(({ address }) => address);
 
 const getMimeType = (fileName) => {
   const ext = path.extname(fileName).toLowerCase();
@@ -334,7 +436,9 @@ function createWindow() {
     webPreferences: {
       nodeIntegration: true,
       contextIsolation: false,
-      webSecurity: false
+      webSecurity: false,
+      // With the tools open a student could read the paper's grading rules or change the score.
+      devTools: !app.isPackaged
     }
   });
 
@@ -347,17 +451,19 @@ function createWindow() {
 
   win.on('blur', () => {
     if (!secureExamMode) return;
-    notifyExamSecurityWarning('检测到切出考试窗口的尝试，系统已重新拉回考试界面。');
+    notifyExamSecurityWarning('检测到切出考试窗口的尝试，系统已重新拉回考试界面。', true);
     refocusSecureWindow(win);
   });
 
-  // DevTools shortcut (F12 or Ctrl+Shift+I) for debugging
-  win.webContents.on('before-input-event', (event, input) => {
-    if ((input.key === 'F12' && input.type === 'keyDown')
-      || (input.key === 'I' && input.control && input.shift && input.type === 'keyDown')) {
-      win.webContents.toggleDevTools();
-    }
-  });
+  // DevTools shortcut (F12 or Ctrl+Shift+I), development only
+  if (!app.isPackaged) {
+    win.webContents.on('before-input-event', (event, input) => {
+      if ((input.key === 'F12' && input.type === 'keyDown')
+        || (input.key === 'I' && input.control && input.shift && input.type === 'keyDown')) {
+        win.webContents.toggleDevTools();
+      }
+    });
+  }
 
   win.webContents.on('before-input-event', (event, input) => {
     if (!secureExamMode || input.type !== 'keyDown') return;
@@ -503,7 +609,8 @@ app.whenReady().then(() => {
 
   protocol.registerBufferProtocol('appimg', async (request, respond) => {
     try {
-      const fileName = decodeURIComponent(request.url.replace('appimg://', ''));
+      // Electron hands over "appimg://<name>/". With that slash macOS and Linux would look for a folder.
+      const fileName = path.basename(decodeURIComponent(new URL(request.url).hostname));
       const filePath = path.join(imageCacheDir, fileName);
       const buffer = await fsp.readFile(filePath);
       respond({
@@ -522,7 +629,7 @@ app.whenReady().then(() => {
     if (typeof url !== 'string' || !url.startsWith('http')) {
       return url;
     }
-    const { filename } = await downloadImageToCache(url);
+    const { filename } = await cacheImage(url);
     return `appimg://${encodeURIComponent(filename)}`;
   });
 
@@ -539,6 +646,18 @@ app.whenReady().then(() => {
       return { success: false, error: error.message || '导出失败' };
     }
   });
+
+  ipcMain.handle('exam-draft-save', (_event, sessionId, json) =>
+    queueDraftTask(sessionId, (filePath) => writeDraft(filePath, json))
+  );
+
+  ipcMain.handle('exam-draft-remove', (_event, sessionId) =>
+    queueDraftTask(sessionId, (filePath) => fsp.rm(filePath, { force: true }))
+  );
+
+  ipcMain.handle('exam-draft-list', () => listDrafts());
+
+  ipcMain.handle('device-info', () => ({ lanIps: getLanIps(), deviceName: os.hostname() }));
 
   ipcMain.handle('exam-security-set', async (event, enabled) => {
     const win = BrowserWindow.fromWebContents(event.sender);

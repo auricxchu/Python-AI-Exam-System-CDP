@@ -1,7 +1,7 @@
 {
   "name": "python-ai-exam-system",
   "private": true,
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Python AI Intelligent Exam System",
   "author": "Exam System Team",
   "main": "electron/main.js",
@@ -13,7 +13,6 @@
     "postinstall": "node scripts/patch-electron-rebuild.js && node scripts/copy-monaco.mjs && node scripts/copy-pyodide.mjs"
   },
   "dependencies": {
-    "@google/genai": "^1.0.0",
     "@monaco-editor/react": "^4.6.0",
     "@supabase/supabase-js": "^2.45.0",
     "electron-updater": "^6.8.3",

@@ -1,8 +1,8 @@
 export type AiProvider = "deepseek" | "gemini" | "openai" | "qwen" | "moonshot";
-export type CloudJsonSchemaKind = "question_generation" | "reference_answer" | "grading";
+export type CloudJsonSchemaKind = "question_generation" | "reference_answer" | "rubric_inference" | "grading";
 
 export const defaultProviderModels: Record<AiProvider, string> = {
-  deepseek: "deepseek-chat",
+  deepseek: "deepseek-flash",
   gemini: "gemini-1.5-flash",
   openai: "gpt-4o-mini",
   qwen: "qwen-plus",
@@ -35,6 +35,7 @@ export const normalizeSettingsRows = (
   return base;
 };
 
+// Only Gemini gets these. The names have to match what services/aiService.ts asks for and reads.
 const responseSchemas: Record<CloudJsonSchemaKind, unknown> = {
   question_generation: {
     type: "OBJECT",
@@ -51,18 +52,37 @@ const responseSchemas: Record<CloudJsonSchemaKind, unknown> = {
       reference_answer: { type: "STRING" }
     }
   },
-  grading: {
+  rubric_inference: {
     type: "OBJECT",
     properties: {
-      path_hit: { type: "BOOLEAN" },
-      detected_tags: {
+      rubric: {
         type: "ARRAY",
         items: {
           type: "OBJECT",
           properties: {
-            code: { type: "STRING" },
+            skillId: { type: "STRING" },
+            description: { type: "STRING" },
+            score: { type: "NUMBER" }
+          },
+          required: ["skillId", "description", "score"]
+        }
+      }
+    },
+    required: ["rubric"]
+  },
+  grading: {
+    type: "OBJECT",
+    properties: {
+      skill_completions: {
+        type: "ARRAY",
+        items: {
+          type: "OBJECT",
+          properties: {
+            skillId: { type: "STRING" },
+            completion: { type: "NUMBER" },
             evidence: { type: "STRING" }
-          }
+          },
+          required: ["skillId", "completion"]
         }
       },
       corrected_answer: { type: "STRING" },
@@ -74,7 +94,8 @@ const responseSchemas: Record<CloudJsonSchemaKind, unknown> = {
           suggestions: { type: "STRING" }
         }
       }
-    }
+    },
+    required: ["skill_completions", "corrected_answer", "feedback"]
   }
 };
 
